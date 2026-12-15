@@ -12,6 +12,7 @@ dependencies = [
     "imagecodecs>=2026.11.11",
     "matplotlib>=3.11.2",
     "numpy>=2.5.5",
+    "pymeshfix>=0.18.1",
     "scikit-image>=0.26.0",
     "scipy>=1.18.1",
     "tifffile>=2026.12.12",
@@ -24,6 +25,10 @@ neuroimaging = "neuroimaging:main"
 [project.optional-dependencies]
 viz3d = [
     "napari[pyqt6]>=0.10.0",
+]
+trace = [
+    "kimimaro>=5.9.0",
+    "navis>=2.0.0",
 ]
 
 [build-system]

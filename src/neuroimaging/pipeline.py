@@ -34,7 +34,8 @@ def main(argv: list[str] | None = None) -> None:
     paths = segment.save(result, args.out, params, args.tif)
     for p in paths.values():
         print(f"wrote {p}")
-    mesh.run(paths["mask"], args.out / "neuron", params.z_scale, args.faces, args.smooth, args.blur, args.level)
+    mesh.run(paths["mask"], args.out / "neuron", params.z_scale, args.faces, args.smooth, args.blur, args.level,
+             args.keep_all_pieces)
 
 
 if __name__ == "__main__":

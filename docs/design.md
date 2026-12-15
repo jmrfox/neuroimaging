@@ -188,6 +188,13 @@ Parameters: `--sigmas`, `--low-pct`, `--high-pct`, `--seed`, `--soma-frac`,
 3. Taubin smoothing (10 rounds). Unlike plain averaging, it does not shrink thin branches.
 4. Quadric decimation to 300,000 triangles (`--faces`), using trimesh with
    fast-simplification (both install from ready-built packages on Windows).
+5. Make it one closed surface. Enclosed cavities are filled before meshing, only the
+   largest connected piece is kept (`--keep-all-pieces` keeps every piece), and
+   MeshFix (`pymeshfix`) closes the few open or tangled edges that decimation leaves.
+   Before this step the saved mesh had 10 pieces and was not closed. None of the 9
+   extra pieces was a cavity: 2 were bits of mask touching the cell only at a corner,
+   3 were thin tips that decimation pinched off, and 4 were stray single triangles.
+   Dropping them removes about 1,250 of 300,000 triangles.
 
 ### Results on the real stack (default settings, `--z-scale 1`)
 
@@ -199,10 +206,8 @@ Measured on 2026-12-15 (16-core Windows PC, 64 GB):
 - **Cell body seed:** auto-found at (z 57, y 271, x 1094).
 - **Mask:** 1,050,961 voxels, 2.0% of the valid voxels. Before keeping the cell's
   piece there were 110 separate pieces; the kept one holds 76% of all candidate voxels.
-- **Mesh:** 149,792 points and 300,000 triangles; `.ply` 5.7 MB, `.obj` 12 MB, `.stl`
-  15 MB. 3 pieces: the cell and two tiny bits that touch it only at a corner. Almost
-  closed: 13 of 450,000 edges are open or shared by three triangles after decimation
-  (before decimation it is fully closed).
+- **Mesh:** 149,162 points and 298,748 triangles; `.ply` 5.7 MB, `.obj` 12 MB, `.stl`
+  15 MB. One piece, fully closed (watertight). About 17 s.
 
 What works:
 - The main dendrite tree left of the cell body and most branches right of it are in
