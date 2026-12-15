@@ -38,3 +38,72 @@ def test_downsample_keeps_full_resolution_coordinates():
 def test_downsample_rejects_zero():
     with pytest.raises(ValueError):
         add_stack(ViewerModel(), make_stack(), downsample=0)
+
+
+def test_mask_layer_matches_stack_scale():
+    from neuroimaging.viz3d import add_mask
+
+    viewer = ViewerModel()
+    mask = make_stack() > 1500
+    layer = add_mask(viewer, mask, z_scale=2.5, downsample=2)
+    assert layer.data.shape == (4, 10, 5)
+    assert tuple(layer.scale) == (2.5, 2, 2)
+    assert set(np.unique(layer.data)) <= {0, 1}
+
+
+def test_mesh_layer_from_saved_file(tmp_path):
+    import trimesh
+
+    from neuroimaging.mesh import load_mesh_zyx, save_mesh
+    from neuroimaging.viz3d import add_mesh
+
+    box = trimesh.creation.box(extents=(10, 4, 2))  # x, y, z
+    save_mesh(box, tmp_path / "box", formats=("ply",))
+    verts, faces = load_mesh_zyx(tmp_path / "box.ply")
+    layer = add_mesh(ViewerModel(), verts, faces)
+    span = verts.max(0) - verts.min(0)
+    assert np.allclose(span, (2, 4, 10))  # z, y, x: the long side is X
+    assert layer.data[1].shape == faces.shape
+
+
+def _box_zyx():
+    import trimesh
+
+    box = trimesh.creation.box(extents=(10, 4, 2))
+    return np.asarray(box.vertices)[:, ::-1].copy(), np.asarray(box.faces)
+
+
+@pytest.mark.parametrize("with_mask", [False, True])
+def test_side_by_side_two_panels_image_and_mesh(with_mask):
+    from neuroimaging.viz3d import add_mask, add_mesh, side_by_side
+
+    viewer = ViewerModel()
+    image = add_stack(viewer, make_stack())
+    mask = add_mask(viewer, make_stack() > 1500) if with_mask else None
+    mesh = add_mesh(viewer, *_box_zyx())
+    side_by_side(viewer, mesh)
+
+    layers = list(viewer.layers)
+    assert viewer.grid.enabled
+    assert viewer.grid.actual_shape(layers) == (1, 2)  # exactly two panels, no empty ones
+    pos = {layer.name: viewer.grid.position(i, layers) for i, layer in enumerate(layers)}
+    assert pos[image.name] == (0, 0)
+    assert pos[mesh.name] == (0, 1)
+    if with_mask:
+        assert pos[mask.name] == (0, 0)  # the mask overlays the image's panel
+
+
+def test_side_by_side_off_by_default():
+    from neuroimaging.viz3d import add_mesh
+
+    viewer = ViewerModel()
+    add_stack(viewer, make_stack())
+    add_mesh(viewer, *_box_zyx())
+    assert not viewer.grid.enabled
+
+
+def test_side_by_side_needs_mesh():
+    from neuroimaging.viz3d import main
+
+    with pytest.raises(SystemExit):
+        main(["missing.tif", "--side-by-side"])

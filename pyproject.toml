@@ -8,11 +8,14 @@ authors = [
 ]
 requires-python = ">=3.12"
 dependencies = [
+    "fast-simplification>=0.2.0",
     "imagecodecs>=2026.11.11",
     "matplotlib>=3.11.2",
     "numpy>=2.5.5",
     "scikit-image>=0.26.0",
+    "scipy>=1.18.1",
     "tifffile>=2026.12.12",
+    "trimesh>=5.2.5",
 ]
 
 [project.scripts]

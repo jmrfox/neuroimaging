@@ -1,6 +1,7 @@
 # Design notes: visualizing and tracing neuron morphology
 
-Status: draft, 2026-12-15. Nothing beyond the first-look visualization is built yet.
+Status: draft, 2026-12-15. Built: first-look visualization, 3D viewer, neuron mask and
+surface mesh (section 4). Next: SWC skeleton (section 5).
 
 ## 1. The data
 
@@ -8,7 +9,7 @@ Status: draft, 2026-12-15. Nothing beyond the first-look visualization is built 
 
 - A 3D stack of 101 depth slices, each 1468 × 525 pixels (axes Z, Y, X).
 - One channel, 16-bit (brightness 0–65,535). Saved by ImageJ 1.54f.
-- Shows **one neuron**: cell body right of centre (around x ≈ 1050, y ≈ 250, z ≈ 50).
+- Shows **one neuron**: cell body right of centre (around x ≈ 1090, y ≈ 270, z ≈ 57).
   Many branches run to the left and look spiny, so it may be a pyramidal neuron
   (to be confirmed).
 
@@ -104,8 +105,144 @@ to many cells.
   and a point-wise distance between the two skeletons.
 - Check visually on the depth-coded view that branches at different depths are not joined.
 
-## 4. Next steps
+## 4. Mask and surface mesh (built)
+
+Plan decision D-3: build the mask and a surface mesh first, then the SWC skeleton in a
+second pull request. Both need the same hard part: deciding which voxels are this
+neuron (the **mask**).
+
+### How to run
+
+```
+# everything in one go (about 2.5 minutes on the full stack)
+uv run python -m neuroimaging.pipeline data/preprocessed_stitched.tif [--z-scale <Z step / XY pixel size>]
+
+# or the two steps separately
+uv run python -m neuroimaging.segment data/preprocessed_stitched.tif [options]
+uv run python -m neuroimaging.mesh outputs/mask.tif [--z-scale ...]
+
+# check the result: image, mask (green) and mesh (cyan) in one window
+uv run --extra viz3d python -m neuroimaging.viz3d data/preprocessed_stitched.tif \
+    --mask outputs/mask.tif --mesh outputs/neuron.ply
+```
+
+In the viewer, the eye icon next to each layer shows or hides it. Hide the mesh to
+compare the mask with the image, or hide both image and mask to see the mesh alone.
+
+To compare the image and the mesh directly, add `--side-by-side` (needs `--mesh`). The
+window splits into two panels using napari's grid mode: the image on the left, with the
+mask on top of it if `--mask` is given, and the mesh alone on the right. The panels
+share one camera, so rotating or zooming either one moves both. Without the flag the
+viewer shows everything in one panel as before.
+
+Files in `outputs/` (not in git):
+
+| File | What it is |
+|---|---|
+| `cleaned.tif` | The image after background flattening, uint16. 0 is background or padding; 1000 = one unit of background noise. Input for the SWC tracer in the next step. |
+| `tubeness.tif` | The tube filter's response, float32. |
+| `mask.tif` | The neuron: 1 inside, 0 outside, uint8. |
+| `segment.json` | Every parameter used, the seed point and summary numbers. |
+| `neuron.ply`, `.stl`, `.obj` | The surface mesh. Coordinates are (x, y, z) in XY-pixel units, z multiplied by `--z-scale`. Opens in Blender, ParaView or MeshLab. |
+| `neuron.json` | Mesh size and closedness. |
+
+### What `neuroimaging.segment` does
+
+1. **Valid-data mask.** Voxels that are exactly 0 are padding and are ignored everywhere.
+2. **Tiles from the padding layout.** Each stitched tile covers its own range of slices,
+   so columns with the same first and last valid slice belong to the same tile. On this
+   stack that finds 5 regions: 3 tiles plus 2 overlap strips. Ragged edges under 2000
+   columns are merged into their nearest region.
+3. **Background flattening.** Inside each tile, each slice is cut into 64-pixel blocks.
+   In each block the background is the median and the noise is the median absolute
+   deviation (a robust measure of spread). Both are blended smoothly across the tile,
+   then subtracted and divided out. The result is in "noise units". Blocks never mix
+   two tiles, so the brightness steps at seams disappear instead of being smeared.
+   One noise level per whole tile and slice was tried first and was not enough: the
+   middle tile is much grainier on its left side, and that grain came through as a web
+   of false branches.
+4. **Tubeness** (scikit-image's Sato filter) at scales 1, 2 and 3 pixels (about the
+   branch radius). It is computed in overlapping blocks on 8 threads; the result is the
+   same as one big call. With `--z-scale` other than 1, Z is resampled to cubic voxels
+   first so a tube looks the same in every direction.
+5. **Hysteresis threshold** on the tubeness, valid voxels only. A voxel is kept if its
+   tubeness is above the *low* threshold and it connects to voxels above the *high*
+   threshold. Thresholds are percentiles of the tubeness over valid voxels: low 97,
+   high 99.5. The low one matters most (see below).
+6. **Cell body.** The tube filter scores blobs low, so the body is added separately.
+   The seed is the brightest point after a wide blur of the background-subtracted image
+   (auto-found at z 57, y 271, x 1094). The body is the blob around it that stays above
+   40% of the seed's blurred brightness. Override the seed with `--seed Z Y X`.
+7. **Keep the piece with the cell body** (pieces touching at edges or corners count as
+   connected), drop specks under 64 voxels, fill enclosed holes up to 64 voxels.
+
+Parameters: `--sigmas`, `--low-pct`, `--high-pct`, `--seed`, `--soma-frac`,
+`--min-object`, `--max-hole`, `--z-scale`. Each run prints what it chose.
+
+### What `neuroimaging.mesh` does
+
+1. Blur the 0/1 mask slightly (0.7 voxel) and pad it with zeros so every surface closes.
+2. Marching cubes at level 0.35 with `spacing=(z_scale, 1, 1)`. The level sits below
+   the usual 0.5 because at 0.5 the blur cuts one-voxel necks, splitting ~40 small
+   pieces off the cell. At 0.35 they stay joined; the surface sits ~0.15 px further out.
+3. Taubin smoothing (10 rounds). Unlike plain averaging, it does not shrink thin branches.
+4. Quadric decimation to 300,000 triangles (`--faces`), using trimesh with
+   fast-simplification (both install from ready-built packages on Windows).
+
+### Results on the real stack (default settings, `--z-scale 1`)
+
+Measured on 2026-12-15 (16-core Windows PC, 64 GB):
+
+- **Runtime:** about 2.5 minutes in all: 11 s flattening, 2 min tubeness, 10 s mask,
+  10 s mesh.
+- **Tiles:** 5 regions found (3 tiles and 2 overlap strips).
+- **Cell body seed:** auto-found at (z 57, y 271, x 1094).
+- **Mask:** 1,050,961 voxels, 2.0% of the valid voxels. Before keeping the cell's
+  piece there were 110 separate pieces; the kept one holds 76% of all candidate voxels.
+- **Mesh:** 149,792 points and 300,000 triangles; `.ply` 5.7 MB, `.obj` 12 MB, `.stl`
+  15 MB. 3 pieces: the cell and two tiny bits that touch it only at a corner. Almost
+  closed: 13 of 450,000 edges are open or shared by three triangles after decimation
+  (before decimation it is fully closed).
+
+What works:
+- The main dendrite tree left of the cell body and most branches right of it are in
+  the mask, including faint stretches that hysteresis bridged.
+- Tile seams are not picked up as lines, and padding is never in the mask.
+- The overexposed cell body is filled in as one solid blob.
+
+Where it falls short (check these in the viewer):
+- **Branches not kept.** The bright branches in the top-right corner (above and right
+  of the cell body) are left out. In the top view they don't touch this cell, so they
+  may belong to another neuron, or the link may be a gap. A very bright, thick segment
+  just left of the seam at x ≈ 967, below the main trunk, is also left out, likely for
+  the same reason.
+- **Other cells' branches kept.** In the left tile, a few branches running to the
+  bottom-left edge are probably from neighbouring cells that touch this one's branches.
+- **Possible seam artifact.** At the seam at x ≈ 967, a short stretch of mask runs
+  right along the seam line above the trunk. It may be a real branch, or the seam.
+- **Thickness.** Branch outlines are about 1 pixel fatter than they look (blur in the
+  image plus the 0.35 mesh level), and spines merge into a bumpy outline.
+- **Depth scale unknown.** With `--z-scale 1` the cell looks flatter than it is.
+
+### Trying other thresholds
+
+| Low threshold (percentile) | Pieces before keeping one | Mask (% of valid voxels) | What changes |
+|---|---|---|---|
+| 96 | 88 | 2.6% | More neighbouring-cell branches join in the left tile |
+| **97 (default)** | 110 | 2.0% | Best balance |
+| 98 | 153 | 1.1% | The lower-right dendrites break off at the cell body and are lost |
+
+Raising the high threshold from 99.5 to 99.8 did not change the kept piece.
+
+## 5. Next: SWC skeleton (second pull request)
+
+PyTube traces `outputs/cleaned.tif`, not the raw file, so its automatic threshold is
+not thrown off by the padding. kimimaro skeletonizes `outputs/mask.tif` as a second
+opinion. `segment.json` gives both the cell-body seed point.
+
+## 6. Next steps
 
 - [ ] Get voxel size and stitching details from the colleague.
 - [ ] Trace a reference in SNT.
-- [ ] Prototype option A.
+- [x] Prototype option A up to the mask and mesh.
+- [ ] SWC skeleton (PyTube, kimimaro cross-check).

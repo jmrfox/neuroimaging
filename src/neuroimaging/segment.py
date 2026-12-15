@@ -1,0 +1,418 @@
+"""Find which voxels belong to the neuron: clean up the stack, then build a binary mask.
+
+Run from the repo root:
+    uv run python -m neuroimaging.segment data/preprocessed_stitched.tif [--z-scale 1.0]
+
+Steps (each one prints what it chose):
+  1. Valid-data mask: voxels that are exactly 0 are stitching padding ("no data").
+  2. Per-tile background flattening. Tiles are inferred from the padding layout (each
+     tile covers its own range of Z slices), then each tile's slices are shifted to a
+     background of 0 and scaled so their noise has spread 1. The result is in "noise
+     units": 5 means five times the background noise above background.
+  3. Tubeness (Sato filter) at a few scales: bright for thin tubes such as branches,
+     low for flat background, noise and blobs.
+  4. Hysteresis threshold on the tubeness, valid voxels only: keep weak tube voxels
+     only if they connect to strong ones.
+  5. Add the cell body, which is a blob and so scores low on tubeness: the bright
+     region around the seed point (auto-detected, or ``--seed z y x``).
+  6. Keep only the connected piece containing the cell body; fill small holes.
+
+Writes to ``outputs/`` (or ``--out``):
+  cleaned.tif   flattened image, uint16, 0 = background or padding, CLEANED_UNITS per noise unit
+  tubeness.tif  filter response, float32
+  mask.tif      the neuron, uint8 0/1
+  segment.json  every parameter used and summary numbers, for the next steps
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+import numpy as np
+import tifffile
+from scipy import ndimage as ndi
+from skimage.filters import apply_hysteresis_threshold, sato
+
+from neuroimaging.viz import load_stack
+
+CLEANED_UNITS = 1000  # cleaned.tif stores noise units x 1000 as uint16
+FULL_CONNECTIVITY = np.ones((3, 3, 3), dtype=bool)  # 26-neighbour: diagonal touches count
+
+
+@dataclass
+class Params:
+    z_scale: float = 1.0
+    sigmas: tuple[float, ...] = (1.0, 2.0, 3.0)  # tubeness scales, in XY pixels (~ branch radius)
+    low_pct: float = 97.0  # hysteresis low threshold: percentile of tubeness in valid voxels
+    high_pct: float = 99.5  # hysteresis high threshold
+    seed: tuple[int, int, int] | None = None  # (z, y, x) inside the cell body; None = auto
+    soma_frac: float = 0.4  # cell body = smoothed brightness above this fraction of the seed's
+    bg_block: int = 64  # block size (px) for local background and noise estimates
+    min_tile_area: int = 2000  # smaller coverage regions are merged into the nearest tile
+    min_object: int = 64  # drop specks smaller than this (voxels) before labelling
+    max_hole: int = 64  # fill enclosed holes up to this size (voxels)
+    block: int = 256  # X width of the blocks the tubeness filter runs on (memory only)
+
+
+@dataclass
+class Result:
+    valid: np.ndarray
+    tiles: np.ndarray  # (Y, X) tile label per column, 0 = no data
+    cleaned: np.ndarray  # float32, noise units
+    tubeness: np.ndarray  # float32
+    mask: np.ndarray  # bool
+    stats: dict = field(default_factory=dict)
+
+
+# --- step 2: tiles and background -------------------------------------------------
+
+
+def infer_tiles(valid: np.ndarray, min_area: int = 2000) -> np.ndarray:
+    """Label each (Y, X) column by the stitched tile it came from.
+
+    Every tile was acquired over its own range of Z slices, so columns from one tile
+    share the same first and last valid slice. Where tiles overlap the range is the
+    union, which forms its own small region: that is fine, overlaps were blended and
+    have their own brightness. Regions smaller than ``min_area`` columns (ragged
+    tile edges) are merged into the nearest large region.
+    """
+    covered = valid.any(axis=0)
+    nz = valid.shape[0]
+    first = np.where(covered, valid.argmax(axis=0), -1)
+    last = np.where(covered, nz - 1 - valid[::-1].argmax(axis=0), -1)
+    signature = first * (nz + 1) + last
+
+    tiles = np.zeros(covered.shape, dtype=np.int32)
+    n = 0
+    for sig in np.unique(signature[covered]):
+        labels, k = ndi.label(signature == sig)
+        sizes = ndi.sum_labels(np.ones_like(labels), labels, index=np.arange(1, k + 1))
+        for i, size in enumerate(sizes, start=1):
+            if size >= min_area:
+                n += 1
+                tiles[labels == i] = n
+    small = covered & (tiles == 0)
+    if small.any() and n > 0:
+        _, (iy, ix) = ndi.distance_transform_edt(tiles == 0, return_indices=True)
+        tiles[small] = tiles[iy[small], ix[small]]
+    elif small.any():  # no region is large enough: treat all coverage as one tile
+        tiles[small] = 1
+    return tiles
+
+
+def flatten_background(stack: np.ndarray, valid: np.ndarray, tiles: np.ndarray, block: int = 64,
+                       return_noise: bool = False):
+    """Shift every tile to a background of 0 and scale its noise to 1, locally.
+
+    Within each tile and slice, the background and the noise are measured in square
+    blocks of ``block`` pixels as the median and the median absolute deviation (MAD)
+    of the valid voxels. The neuron fills only a few percent of voxels, so the median
+    is the background, not the cell. The block values are then blended smoothly
+    (bilinear) across the tile. Blocks never mix two tiles, so a tile edge stays a
+    clean step that the flattening removes, rather than a ramp it smears.
+
+    Local blocks matter: one tile in this stack is much grainier on one side than the
+    other, and a single noise level per tile let that grain through as "structure".
+    Padding is set to 0, the new background level, so it creates no edge either.
+
+    With ``return_noise`` also returns the noise level used at each voxel (1 in
+    padding), so ``cleaned * noise`` is the image with only the background removed.
+    """
+    out = np.zeros(stack.shape, dtype=np.float32)
+    noise_map = np.ones(stack.shape, dtype=np.float32) if return_noise else None
+    for t in range(1, int(tiles.max()) + 1):
+        cols = tiles == t
+        ys, xs = np.nonzero(cols)
+        y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+        sub_cols = cols[y0:y1, x0:x1]
+        tile_vals = stack[:, y0:y1, x0:x1][:, sub_cols]
+        tile_vals = tile_vals[tile_vals > 0]
+        if tile_vals.size == 0:
+            continue
+        fallback = _median_mad(tile_vals.astype(np.float32))
+        for z in range(stack.shape[0]):
+            img = stack[z, y0:y1, x0:x1].astype(np.float32)
+            ok = sub_cols & valid[z, y0:y1, x0:x1]
+            if not ok.any():
+                continue
+            bg, noise = _block_stats(img, ok, block, fallback)
+            out[z, y0:y1, x0:x1][ok] = ((img - bg) / noise)[ok]
+            if noise_map is not None:
+                noise_map[z, y0:y1, x0:x1][ok] = noise[ok]
+    return (out, noise_map) if return_noise else out
+
+
+def _block_stats(img: np.ndarray, ok: np.ndarray, block: int, fallback) -> tuple[np.ndarray, np.ndarray]:
+    """Per-block median and MAD of ``img[ok]``, blended to full size.
+
+    Blocks with too few valid voxels borrow from their nearest neighbour that has
+    enough; if none has, the whole tile's values are used.
+    """
+    ny, nx = img.shape
+    by, bx = max(1, round(ny / block)), max(1, round(nx / block))
+    yb = np.linspace(0, ny, by + 1).astype(int)
+    xb = np.linspace(0, nx, bx + 1).astype(int)
+    med = np.full((by, bx), np.nan, dtype=np.float32)
+    mad = np.full((by, bx), np.nan, dtype=np.float32)
+    min_count = max(50, (ny // by) * (nx // bx) // 4)
+    for i in range(by):
+        for j in range(bx):
+            vals = img[yb[i]:yb[i + 1], xb[j]:xb[j + 1]][ok[yb[i]:yb[i + 1], xb[j]:xb[j + 1]]]
+            if vals.size >= min_count:
+                med[i, j], mad[i, j] = _median_mad(vals)
+    missing = np.isnan(med)
+    if missing.all():
+        return (np.full(img.shape, fallback[0], np.float32), np.full(img.shape, fallback[1], np.float32))
+    if missing.any():
+        _, (iy, ix) = ndi.distance_transform_edt(missing, return_indices=True)
+        med, mad = med[iy, ix], mad[iy, ix]
+    return _upsample(med, img.shape), _upsample(mad, img.shape)
+
+
+def _upsample(grid: np.ndarray, shape) -> np.ndarray:
+    """Bilinear blend of a block grid to ``shape``, block centres at block centres."""
+    gy, gx = grid.shape
+    yc = (np.arange(shape[0]) + 0.5) * gy / shape[0] - 0.5
+    xc = (np.arange(shape[1]) + 0.5) * gx / shape[1] - 0.5
+    yy, xx = np.meshgrid(np.clip(yc, 0, gy - 1), np.clip(xc, 0, gx - 1), indexing="ij")
+    return ndi.map_coordinates(grid, [yy, xx], order=1, mode="nearest").astype(np.float32)
+
+
+def _median_mad(values: np.ndarray) -> tuple[float, float]:
+    med = float(np.median(values))
+    mad = 1.4826 * float(np.median(np.abs(values - med)))  # 1.4826: MAD -> std for Gaussian noise
+    return med, max(mad, 1e-3)
+
+
+# --- step 3: tubeness ---------------------------------------------------------------
+
+
+def tubeness(image: np.ndarray, sigmas, z_scale: float = 1.0, block: int = 256) -> np.ndarray:
+    """Sato tubeness of bright tubes, computed in overlapping X blocks to bound memory.
+
+    The filter only looks a few sigmas around each voxel, so blocks with a margin of
+    4 x the largest sigma give the same answer as one big call. If ``z_scale`` is not
+    1, Z is first resampled to cubic voxels so the tube scales are the same in every
+    direction, then the response is resampled back.
+    """
+    work = image
+    if z_scale != 1.0:
+        work = ndi.zoom(image, (z_scale, 1, 1), order=1)
+    margin = int(np.ceil(4 * max(sigmas)))
+    out = np.zeros(work.shape, dtype=np.float32)
+    nx = work.shape[2]
+
+    def run(x0: int) -> None:
+        x1 = min(x0 + block, nx)
+        a, b = max(0, x0 - margin), min(nx, x1 + margin)
+        resp = sato(work[:, :, a:b], sigmas=sigmas, black_ridges=False, mode="reflect")
+        out[:, :, x0:x1] = resp[:, :, x0 - a : x0 - a + (x1 - x0)]
+
+    # The heavy numpy/scipy calls release the GIL, so threads run blocks in parallel.
+    workers = min(8, os.cpu_count() or 1)
+    with ThreadPoolExecutor(workers) as pool:
+        list(pool.map(run, range(0, nx, block)))
+    if z_scale != 1.0:
+        factor = image.shape[0] / out.shape[0]
+        out = ndi.zoom(out, (factor, 1, 1), order=1)
+        out = _fit_shape(out, image.shape)
+    return out
+
+
+def _fit_shape(arr: np.ndarray, shape) -> np.ndarray:
+    """Crop or edge-pad ``arr`` to ``shape`` (zoom can be off by one slice)."""
+    arr = arr[: shape[0], : shape[1], : shape[2]]
+    pad = [(0, s - a) for s, a in zip(shape, arr.shape)]
+    return np.pad(arr, pad, mode="edge") if any(p[1] for p in pad) else arr
+
+
+# --- step 5: cell body --------------------------------------------------------------
+
+
+def find_seed(above_background: np.ndarray) -> tuple[int, int, int]:
+    """Centre of the brightest large blob: the maximum after a wide blur.
+
+    ``above_background`` is the image with each tile's background subtracted but not
+    divided by its noise. Subtracting stops a brighter tile from winning just for its
+    background; not dividing keeps a quiet tile's specks from outranking a cell body
+    that sits in a noisier tile (which happened on the real stack). The blur (sigma 4
+    voxels) averages away single bright voxels and thin branches, so the peak lands in
+    the thick, bright cell body.
+    """
+    blurred = ndi.gaussian_filter(above_background.astype(np.float32, copy=False), 4)
+    return tuple(int(i) for i in np.unravel_index(np.argmax(blurred), blurred.shape))
+
+
+def soma_region(cleaned: np.ndarray, seed, frac: float) -> np.ndarray:
+    """The blob around ``seed`` that stays above ``frac`` of the seed's blurred brightness."""
+    blurred = ndi.gaussian_filter(cleaned, 2)
+    level = frac * blurred[seed]
+    labels, _ = ndi.label(blurred >= level, structure=FULL_CONNECTIVITY)
+    lab = labels[seed]
+    return labels == lab if lab else np.zeros(cleaned.shape, dtype=bool)
+
+
+# --- the whole thing ----------------------------------------------------------------
+
+
+def build_mask(tube: np.ndarray, cleaned: np.ndarray, valid: np.ndarray, seed, p: Params,
+               stats: dict | None = None, log=print, auto_seed: bool = False) -> np.ndarray:
+    """Steps 4 to 6: threshold the tubeness, add the cell body, keep the piece it is in.
+
+    Cheap compared with the filter, so it can be rerun on a saved ``tubeness.tif`` to
+    try other thresholds. ``stats`` (if given) collects the numbers it reports.
+    """
+    stats = {} if stats is None else stats
+    seed = tuple(int(c) for c in seed)
+    vals = tube[valid]
+    low, high = (float(v) for v in np.percentile(vals, [p.low_pct, p.high_pct]))
+    stats.update(tube_low=low, tube_high=high)
+    log(f"hysteresis on tubeness: low {low:.3g} ({p.low_pct} pct), high {high:.3g} ({p.high_pct} pct)")
+    mask = apply_hysteresis_threshold(tube, low, high) & valid
+
+    stats["seed"] = list(seed)
+    soma = soma_region(cleaned, seed, p.soma_frac) & valid
+    stats["soma_voxels"] = int(soma.sum())
+    log(f"cell body seed (z, y, x) {seed}{' (auto)' if auto_seed else ''}; "
+        f"body region {stats['soma_voxels']} voxels")
+    mask |= soma
+
+    mask = _remove_small(mask, p.min_object)
+    labels, n = ndi.label(mask, structure=FULL_CONNECTIVITY)
+    stats["components_before"] = int(n)
+    keep = _component_at(labels, seed)
+    if keep == 0:
+        raise RuntimeError(f"no mask component near the seed {seed}; try --seed or lower thresholds")
+    mask = labels == keep
+    sizes = np.bincount(labels.ravel())
+    stats["kept_component_share"] = float(sizes[keep] / max(1, sizes[1:].sum()))
+    log(f"connected pieces: {n}; kept the one at the cell body "
+        f"({stats['kept_component_share']:.0%} of all mask voxels)")
+
+    mask = _fill_small_holes(mask, p.max_hole) & valid
+    stats["mask_voxels"] = int(mask.sum())
+    stats["mask_fraction_of_valid"] = float(mask.sum() / max(1, valid.sum()))
+    log(f"mask: {stats['mask_voxels']} voxels = {stats['mask_fraction_of_valid']:.2%} of valid voxels")
+    return mask
+
+
+def segment(stack: np.ndarray, p: Params, log=print) -> Result:
+    t0 = time.perf_counter()
+    stats: dict = {}
+
+    valid = stack > 0
+    stats["valid_fraction"] = float(valid.mean())
+    log(f"valid (non-padding) voxels: {stats['valid_fraction']:.1%}")
+
+    tiles = infer_tiles(valid, p.min_tile_area)
+    stats["tiles"] = int(tiles.max())
+    log(f"tiles inferred from padding layout: {stats['tiles']}")
+
+    cleaned, noise = flatten_background(stack, valid, tiles, p.bg_block, return_noise=True)
+    log(f"background flattened per tile, slice and {p.bg_block}-px block "
+        f"(units: background noise) [{time.perf_counter() - t0:.0f} s]")
+
+    log(f"tubeness filter, sigmas {p.sigmas} px ...")
+    tube = tubeness(cleaned, p.sigmas, p.z_scale, p.block)
+    tube[~valid] = 0
+    log(f"tubeness done [{time.perf_counter() - t0:.0f} s]")
+
+    seed = tuple(p.seed) if p.seed is not None else find_seed(cleaned * noise)
+    del noise
+    mask = build_mask(tube, cleaned, valid, seed, p, stats, log, auto_seed=p.seed is None)
+    stats["seconds"] = round(time.perf_counter() - t0, 1)
+    log(f"done in {stats['seconds']} s")
+    return Result(valid, tiles, cleaned, tube, mask, stats)
+
+
+def _remove_small(mask: np.ndarray, min_size: int) -> np.ndarray:
+    labels, n = ndi.label(mask, structure=FULL_CONNECTIVITY)
+    sizes = np.bincount(labels.ravel())
+    small = sizes < min_size
+    small[0] = True
+    return ~small[labels]
+
+
+def _fill_small_holes(mask: np.ndarray, max_size: int) -> np.ndarray:
+    holes, _ = ndi.label(~mask)  # 6-neighbour for the background, the usual pairing
+    sizes = np.bincount(holes.ravel())
+    small = sizes <= max_size
+    small[0] = False
+    return mask | small[holes]
+
+
+def _component_at(labels: np.ndarray, seed, radius: int = 10) -> int:
+    """Label at ``seed``, else the most common label within ``radius`` voxels of it."""
+    if labels[seed]:
+        return int(labels[seed])
+    sl = tuple(slice(max(0, c - radius), c + radius + 1) for c in seed)
+    near = labels[sl]
+    near = near[near > 0]
+    return int(np.bincount(near).argmax()) if near.size else 0
+
+
+def save(result: Result, out_dir: Path, params: Params, source: Path) -> dict[str, Path]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    paths = {k: out_dir / f"{k}.tif" for k in ("cleaned", "tubeness", "mask")}
+    cleaned16 = np.clip(result.cleaned * CLEANED_UNITS, 0, 65535).astype(np.uint16)
+    tifffile.imwrite(paths["cleaned"], cleaned16, imagej=True, metadata={"axes": "ZYX"})
+    tifffile.imwrite(paths["tubeness"], result.tubeness.astype(np.float32), imagej=True, metadata={"axes": "ZYX"})
+    tifffile.imwrite(paths["mask"], result.mask.astype(np.uint8), imagej=True, metadata={"axes": "ZYX"})
+    info = {"source": str(source), "params": asdict(params), "stats": result.stats,
+            "cleaned_units_per_noise": CLEANED_UNITS, "axes": "ZYX"}
+    paths["json"] = out_dir / "segment.json"
+    paths["json"].write_text(json.dumps(info, indent=2))
+    return paths
+
+
+def add_arguments(parser: argparse.ArgumentParser) -> None:
+    d = Params()
+    parser.add_argument("--z-scale", type=float, default=d.z_scale,
+                        help="Z step / XY pixel size (default 1)")
+    parser.add_argument("--sigmas", type=float, nargs="+", default=list(d.sigmas),
+                        help=f"tubeness scales in XY pixels, about the branch radius (default {d.sigmas})")
+    parser.add_argument("--low-pct", type=float, default=d.low_pct,
+                        help=f"hysteresis low threshold, percentile of tubeness (default {d.low_pct})")
+    parser.add_argument("--high-pct", type=float, default=d.high_pct,
+                        help=f"hysteresis high threshold, percentile of tubeness (default {d.high_pct})")
+    parser.add_argument("--seed", type=int, nargs=3, metavar=("Z", "Y", "X"),
+                        help="a voxel inside the cell body (default: auto-detect)")
+    parser.add_argument("--soma-frac", type=float, default=d.soma_frac,
+                        help=f"cell body = blurred brightness above this fraction of the seed's (default {d.soma_frac})")
+    parser.add_argument("--min-object", type=int, default=d.min_object,
+                        help=f"drop pieces smaller than this many voxels (default {d.min_object})")
+    parser.add_argument("--max-hole", type=int, default=d.max_hole,
+                        help=f"fill enclosed holes up to this many voxels (default {d.max_hole})")
+
+
+def params_from_args(args) -> Params:
+    return Params(z_scale=args.z_scale, sigmas=tuple(args.sigmas), low_pct=args.low_pct,
+                  high_pct=args.high_pct, seed=tuple(args.seed) if args.seed else None,
+                  soma_frac=args.soma_frac, min_object=args.min_object, max_hole=args.max_hole)
+
+
+def main(argv: list[str] | None = None) -> dict[str, Path]:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("tif", type=Path)
+    parser.add_argument("--out", type=Path, default=Path("outputs"))
+    add_arguments(parser)
+    args = parser.parse_args(argv)
+    params = params_from_args(args)
+
+    stack = load_stack(args.tif)
+    print(f"stack {stack.shape} {stack.dtype}")
+    result = segment(stack, params)
+    paths = save(result, args.out, params, args.tif)
+    for p in paths.values():
+        print(f"wrote {p}")
+    return paths
+
+
+if __name__ == "__main__":
+    main()
