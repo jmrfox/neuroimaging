@@ -1,0 +1,23 @@
+[project]
+name = "neuroimaging"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Jordan M. R. Fox", email = "jordanmrfox@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "imagecodecs>=2026.11.11",
+    "matplotlib>=3.11.2",
+    "numpy>=2.5.5",
+    "scikit-image>=0.26.0",
+    "tifffile>=2026.12.12",
+]
+
+[project.scripts]
+neuroimaging = "neuroimaging:main"
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14.0"]
+build-backend = "uv_build"

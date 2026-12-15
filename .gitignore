@@ -221,3 +221,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Project data and generated figures (raw stack is ~150 MB, above GitHub's 100 MB file limit)
+data/
+outputs/
