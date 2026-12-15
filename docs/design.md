@@ -45,6 +45,25 @@ Design choices:
   stitching padding does not wash out the background.
 - A gamma of 0.6 lifts faint thin branches without blowing out the bright ones.
 
+### 3D viewer
+
+`src/neuroimaging/viz3d.py` opens the stack in **napari**, a desktop viewer for 3D images:
+
+```
+uv run --extra viz3d python -m neuroimaging.viz3d data/preprocessed_stitched.tif [--z-scale <Z step / XY pixel size>] [--downsample N]
+```
+
+- napari is large (it brings its own Qt window toolkit), so it is an optional extra
+  (`viz3d`) rather than a core dependency; `--extra viz3d` installs it on first run.
+- The window starts in 3D with a maximum intensity projection (each screen pixel shows
+  the brightest voxel along its line of sight) and the `magma` colour map. Drag to
+  rotate, scroll to zoom. The 2D/3D button at the bottom left switches to single
+  slices, with a slider to step through Z.
+- Same display choices as the PNGs: range from non-zero voxels only, gamma 0.6.
+- `--z-scale` has the same meaning as above. At the default of 1 the stack looks very
+  thin from the side (101 slices against 1468 × 525 pixels) until the real ratio is known.
+- `--downsample N` keeps every Nth pixel in X and Y for a lighter, faster view.
+
 ## 3. Automatic morphology tracing: options
 
 Goal: turn the image into a branching skeleton (3D points with parent–child links),
