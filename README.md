@@ -16,6 +16,9 @@ uv run python -m neuroimaging.pipeline data/preprocessed_stitched.tif
 # Check them over the image in the 3D viewer
 uv run --extra viz3d python -m neuroimaging.viz3d data/preprocessed_stitched.tif --mask outputs/mask.tif --mesh outputs/neuron.ply
 
+# Same, with the image (and mask) and the mesh in two panels side by side, rotating together
+uv run --extra viz3d python -m neuroimaging.viz3d data/preprocessed_stitched.tif --mask outputs/mask.tif --mesh outputs/neuron.ply --side-by-side
+
 # Tests
 uv run --extra viz3d pytest
 ```

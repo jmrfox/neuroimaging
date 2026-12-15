@@ -10,6 +10,10 @@ Optional overlays, from ``neuroimaging.segment`` and ``neuroimaging.mesh``:
     --mask outputs/mask.tif     the neuron mask, as a coloured labels layer
     --mesh outputs/neuron.ply   the surface mesh, as a surface layer
 Toggle each layer with the eye icon in the layer list to compare them.
+
+    --side-by-side              (with --mesh) image on the left, mesh on the right,
+                                sharing one camera: rotate or zoom either, both follow.
+                                With --mask, the mask sits on the image's panel.
 """
 
 from __future__ import annotations
@@ -73,9 +77,31 @@ def add_mesh(viewer, vertices_zyx: np.ndarray, faces: np.ndarray, name: str = "m
     return viewer.add_surface((vertices_zyx, faces), name=name, colormap="cyan", opacity=0.8, shading="smooth")
 
 
+def side_by_side(viewer, mesh_layer) -> None:
+    """Show the mesh in its own panel to the right of everything else, in napari's grid mode.
+
+    The grid fills panels in layer-list order, ``stride`` layers per panel. With the
+    mesh last, a stride of (number of layers - 1) puts the image (and mask, if any) in
+    the first panel and the mesh alone in the second: two panels, never an empty one.
+    All panels share one camera, so rotating or zooming one moves both.
+    """
+    layers = viewer.layers
+    if layers.index(mesh_layer) != len(layers) - 1:
+        layers.move(layers.index(mesh_layer), len(layers))
+    viewer.grid.stride = max(1, len(layers) - 1)
+    viewer.grid.shape = (1, 2)
+    viewer.grid.enabled = True
+
+
 def view(stack: np.ndarray, z_scale: float = 1.0, downsample: int = 1, show: bool = True,
-         mask: np.ndarray | None = None, mesh: tuple[np.ndarray, np.ndarray] | None = None):
-    """Open a napari window showing ``stack`` in 3D (plus optional mask and mesh); return the viewer."""
+         mask: np.ndarray | None = None, mesh: tuple[np.ndarray, np.ndarray] | None = None,
+         split: bool = False):
+    """Open a napari window showing ``stack`` in 3D (plus optional mask and mesh); return the viewer.
+
+    ``split`` (needs ``mesh``) shows the image and the mesh side by side; see ``side_by_side``.
+    """
+    if split and mesh is None:
+        raise ValueError("side-by-side view needs a mesh")
     import napari  # imported here so the rest of the package works without the extra
 
     viewer = napari.Viewer(title="neuroimaging viz3d", ndisplay=3, show=show)
@@ -83,7 +109,9 @@ def view(stack: np.ndarray, z_scale: float = 1.0, downsample: int = 1, show: boo
     if mask is not None:
         add_mask(viewer, mask, z_scale=z_scale, downsample=downsample)
     if mesh is not None:
-        add_mesh(viewer, *mesh)
+        mesh_layer = add_mesh(viewer, *mesh)
+        if split:
+            side_by_side(viewer, mesh_layer)
     viewer.reset_view()
     return viewer
 
@@ -97,7 +125,11 @@ def main(argv: list[str] | None = None) -> None:
                         help="keep every Nth pixel in X and Y, for a lighter, faster view")
     parser.add_argument("--mask", type=Path, help="neuron mask TIFF (from neuroimaging.segment) to overlay")
     parser.add_argument("--mesh", type=Path, help="surface mesh .ply/.stl/.obj (from neuroimaging.mesh) to show")
+    parser.add_argument("--side-by-side", action="store_true",
+                        help="image (and mask) on the left, mesh on the right, one shared camera; needs --mesh")
     args = parser.parse_args(argv)
+    if args.side_by_side and not args.mesh:
+        parser.error("--side-by-side needs --mesh")
 
     import napari
 
@@ -113,7 +145,8 @@ def main(argv: list[str] | None = None) -> None:
         mesh = load_mesh_zyx(args.mesh)
         print(f"mesh {len(mesh[0]):,} vertices, {len(mesh[1]):,} triangles (made with its own --z-scale)")
     print(f"stack {stack.shape} {stack.dtype}; opening napari viewer")
-    view(stack, z_scale=args.z_scale, downsample=args.downsample, mask=mask, mesh=mesh)
+    view(stack, z_scale=args.z_scale, downsample=args.downsample, mask=mask, mesh=mesh,
+         split=args.side_by_side)
     napari.run()
 
 

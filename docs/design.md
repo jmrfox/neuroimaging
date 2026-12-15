@@ -129,6 +129,12 @@ uv run --extra viz3d python -m neuroimaging.viz3d data/preprocessed_stitched.tif
 In the viewer, the eye icon next to each layer shows or hides it. Hide the mesh to
 compare the mask with the image, or hide both image and mask to see the mesh alone.
 
+To compare the image and the mesh directly, add `--side-by-side` (needs `--mesh`). The
+window splits into two panels using napari's grid mode: the image on the left, with the
+mask on top of it if `--mask` is given, and the mesh alone on the right. The panels
+share one camera, so rotating or zooming either one moves both. Without the flag the
+viewer shows everything in one panel as before.
+
 Files in `outputs/` (not in git):
 
 | File | What it is |
