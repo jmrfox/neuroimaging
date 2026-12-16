@@ -277,39 +277,45 @@ are (x, y, z) in XY pixels with z multiplied by `--z-scale`, the same as the mes
   setting, so for `--z-scale` other than 1 the image is stretched in Z first.
 - **kimimaro** (cross-check) skeletonizes `mask.tif` with the TEASAR method: it walks
   along the middle of the mask from a root and adds the longest path to an untouched
-  part, again and again. `--teasar-scale` and `--teasar-const` control how short a side
-  branch it still picks up.
+  part, again and again. After each path it blanks a tube of radius `--teasar-scale` x
+  (local radius) + `--teasar-const` px around it; only parts sticking out of that tube
+  start new branches. Defaults 3 and 15 (see "Tuning for a cable model" below).
 
 ### Clean-up (navis), the same for both
 
 Keep only the tree touching the cell body (PyTube also traces other cells and noise as
-separate trees), root it at the point nearest the seed from `segment.json`, prune side
-spurs under 20 px (`--prune`; that also drops spines and the short stubs that
-skeletonizing leaves, which would otherwise count as branches), smooth positions along
+separate trees), root it at the point nearest the seed from `segment.json`, prune tip
+branches shorter than 3 x the radius of the branch they leave (`--rel-prune`, repeated
+until nothing changes; `--prune` adds a fixed minimum in px, off by default; with
+`--rel-prune 0` it is the old fixed cut at 20 px), smooth positions along
 branches over 5 points (`--smooth`; takes out voxel-step zig-zags that add false
-length), and renumber points 1..N with every parent before its children.
+length), and renumber points 1..N with every parent before its children. The tips
+removed by pruning are counted per remaining unbranched stretch of the tree and saved
+in `trace.json` (`segments`: SWC node ids at each end, length, count).
 
-### Results on the real stack (`--z-scale 1`, 2026-12-15)
+### Results on the real stack (`--z-scale 1`, defaults, 2026-12-16)
 
 | | PyTube on cleaned.tif | kimimaro on mask.tif |
 |---|---|---|
-| Time | 2.3 min | 4.1 min |
-| Total branch length ("cable") | 35,900 px | 21,300 px |
-| Branch points | 220 | 284 |
-| Tips | 244 | 286 |
+| Time | 2.3 min | 0.8 min |
+| Total branch length ("cable") | 36,600 px | 19,100 px |
+| Branch points | 253 | 148 |
+| Tips | 281 | 150 |
+| Typical tip-branch length (median) | | 59 px |
 | Separate trees in its raw output | 11 (94% of the cable is in the cell's tree) | 1 |
 | Root distance from the seed | 4.2 px | 1.0 px |
-| Share of its cable within 5 px of the other tracing | 54% | 91% |
+| Share of its cable within 5 px of the other tracing | 49% | 93% |
 
-Lengths are in pixels until the voxel size is known. Settings matter: with spurs pruned
-only under 10 px and no smoothing, kimimaro gave 27,400 px, 460 branch points and 464
-tips (mostly stubs and spines), and PyTube 38,100 px.
+Lengths are in pixels until the voxel size is known. The first version of this PR
+(kimimaro scale 1.5, const 4, fixed 20 px prune) gave kimimaro 21,300 px, 284 branch
+points and 286 tips, many of them spine-sized stubs.
 
 The Sholl profiles (branch crossings on spheres of growing radius around the cell
-body, `sholl.png`) have the same shape: a peak at about 230 px from the cell body,
-a second bump near 1,000 px. PyTube's curve sits higher throughout, by its extra cable.
+body, `sholl.png`) have the same shape: a peak at about 230 to 240 px from the cell
+body, a second bump near 1,000 px. PyTube's curve sits higher throughout, by its extra
+cable.
 
-**Where they agree.** Nearly all of kimimaro's tree (91%) lies along PyTube's: the main
+**Where they agree.** Nearly all of kimimaro's tree (93%) lies along PyTube's: the main
 dendrites, the cell body and the right-side branches are traced the same way by both.
 
 **Where they differ, and what is wrong with each:**
@@ -324,9 +330,7 @@ dendrites, the cell body and the right-side branches are traced the same way by 
     attaches to the tree;
   - long lines through dark areas, some on faint fibres, some on what looks like noise.
 - *kimimaro inherits the mask's errors*: it misses the top-right branches and keeps the
-  neighbouring-cell branches the mask kept in the bottom-left of the left tile. Its
-  branch-point count is still somewhat inflated by short side stubs that survive the
-  20 px prune.
+  neighbouring-cell branches the mask kept in the bottom-left of the left tile.
 
 **Main SWC: kimimaro** (`neuron.swc`; `--main pytube` switches). Its errors are the
 mask's, which are known and visible in the viewer, and almost all of it is confirmed
@@ -334,8 +338,63 @@ by PyTube. PyTube's extra 40% of cable cannot be separated into real and false p
 without a hand-checked reference, so its totals and Sholl counts would be inflated by
 an unknown amount. PyTube is the better guide to *where the mask is missing branches*.
 
+### Tuning kimimaro for a cable model (decision D-5)
+
+The tree is meant for a cable model, so a tip should be the end of a real dendrite. Spines
+and surface lumps are not branches; a cable model folds them into a "spine factor" on
+the membrane area of the branch they sit on. The first settings made a branch out of
+anything sticking out about 1.5 radii + 4 px, which is spine-sized.
+
+Sweep on the real stack: 14 kimimaro runs (scale 1.5 to 6, const 4 to 30 px, kimimaro's
+cell-body handling on or off, mask smoothing on or off), each pruned four ways. The
+table, contact sheets and full notes are in the comparison page (not in the repo; built
+by `.pane/scratch/sweep_*.py` in the working copy). Main rows, pruned at 3 x radius:
+
+| kimimaro setting | Tips | Branch points | Cable (px) | Tip branches < 20 px | Share of PyTube's tree covered |
+|---|---|---|---|---|---|
+| scale 1.5, const 4 (old) | 445 | 441 | 24,222 | 64% | 56% |
+| scale 3, const 4 | 242 | 240 | 21,361 | 33% | 54% |
+| **scale 3, const 15 (new default)** | **150** | **148** | **19,094** | **11%** | **50%** |
+| scale 4.5, const 15 | 140 | 138 | 18,615 | 10% | 48% |
+| scale 6, const 15 | 126 | 124 | 17,859 | 8% | 47% |
+| scale 4.5, const 30 | 113 | 111 | 17,084 | 9% | 45% |
+| scale 3, const 15, mask smoothed | 114 | 112 | 16,278 | 8% | 43% |
+
+- **Spacing settings are the main lever.** Pruning by thickness cannot rescue the old
+  setting (445 tips), because 3 x radius is only 3 to 6 px on thin dendrites. Scale 3,
+  const 15 is the gentlest setting that clears spine-sized stubs; larger values start
+  dropping real side branches (less of PyTube's tree covered).
+- **Pruning relative to thickness** (`prune_relative`): a tip branch is measured from
+  its parent's centre line, so a bump on a thick dendrite looks longer than the same
+  bump on a thin one; comparing with the parent's radius treats both the same. k = 2,
+  3, 4 gave 170, 150, 144 tips; a 5 px minimum on top changed nothing, so it is off.
+- **kimimaro's cell-body handling: off.** It switches on where the mask is at least
+  6 px deep (dendrites here reach about 5.5 px, the cell body about 8) and blanks a ball
+  of 1.5 x depth + 3 px (about 15 px, the size of the bright cell body). On this cell it
+  joined 5 to 7 distant pieces straight to the cell body with links up to 1,030 px long,
+  adding 2,500 to 2,800 px of length that is not there. Without it the cell body is
+  already clean at scale 3, const 15. Kept as `--soma`.
+- **Mask smoothing: off.** Blurring (sigma 1 px) and re-thresholding shrank the mask by
+  9% and cut 15% of the cable, including real thin branch ends. Kept as `--mask-smooth`.
+- **Spine counts are an undercount.** At the new settings kimimaro never starts a path
+  into most spines, so only 92 bumps are trimmed and counted (at most 7 on one branch). A
+  spine factor needs another measure, for example the mask volume of each branch beyond
+  a smooth tube of its radius.
+
+**Radius bias.** At 400 points along the dendrites (away from branch points), I took the
+image brightness across the branch and halved the width where it is above half its
+peak. The mask is about 0.75 px wider than that on each side. The SWC radius, however, is
+the distance from the centre line to the *nearest* mask edge in 3D, which includes the
+shallower depth direction. So it is about 1.1 px too small on thin dendrites (2.0
+against 2.9 px), about right on medium ones (3 px), and about 0.8 px too large on thick
+ones (3.7 px). Radii also come in whole-pixel steps, and microscope blur widens thin
+branches in the image. A 1 px error on a 2 px radius changes membrane area by about
+half and resistance along the branch about two-fold, so radii need a proper fit (after
+the voxel size is known) before modelling. Not fixed here.
+
 ### Next
 
+A napari tool to delete wrong branches by hand and save a corrected SWC (D-6).
 A hand-traced reference in SNT would settle which of PyTube's extra branches are real.
 Restricting PyTube's tree to the mask plus the branches it adds at mask tips would
 combine the strengths of both, but that is a separate step.

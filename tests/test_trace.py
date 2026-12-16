@@ -77,6 +77,72 @@ def test_prune_removes_short_spur(tmp_path):
     assert trace.measure(pruned, SEED_XYZ)["tips"] == 1
 
 
+def write_bumpy_trunk(path):
+    """A thick trunk (radius 4, 200 px along x) with five short bumps (7 px from the
+    centre line, like spines) and one long real side branch (radius 2, 60 px), which
+    itself carries two bumps scaled to its thinner radius (4 px)."""
+    rows, nid = [], 0
+
+    def add(x, y, r, parent):
+        nonlocal nid
+        nid += 1
+        rows.append(f"{nid} 3 {x} {y} 0 {r} {parent}")
+        return nid
+
+    trunk = {}
+    prev = -1
+    for x in range(0, 201, 2):
+        prev = trunk[x] = add(x, 0, 4, prev)
+    for x0 in (20, 50, 80, 110, 170):  # bumps: 7 px from the centre line < 3 x 4
+        p = trunk[x0]
+        for y in range(2, 8, 2):
+            p = add(x0, y if x0 != 110 else -y, 4, p)
+        p = add(x0, 7 if x0 != 110 else -7, 1, p)
+    side, p = {}, trunk[140]
+    for y in range(-2, -62, -2):  # the real side branch, 60 px long
+        p = side[y] = add(140, y, 2, p)
+    for y0 in (-20, -40):  # bumps on the side branch: 4 px < 3 x 2
+        q = add(142, y0, 2, side[y0])
+        add(144, y0, 1, q)
+    path.write_text("# bumpy trunk\n" + "\n".join(rows) + "\n")
+    return path
+
+
+def test_relative_prune_removes_bumps_keeps_real_branch(tmp_path):
+    raw = trace.read_swc(write_bumpy_trunk(tmp_path / "bumpy.swc"))
+    before = trace.measure(raw, [0, 0, 0])
+    assert before["tips"] == 1 + 5 + 1 + 2  # trunk end, bumps, side branch end, side bumps
+    pruned, spines = trace.prune_relative(raw, k=3)
+    m = trace.measure(pruned, [0, 0, 0])
+    assert m["tips"] == 2 and m["branch_points"] == 1, "only trunk end and side branch remain"
+    assert sum(spines.values()) == 7
+    ys = pruned.nodes.y.to_numpy()
+    assert ys.min() <= -59, "the 60 px side branch is kept whole"
+    assert ys.max() <= 0.5, "the bumps above the trunk are gone"
+    # a fixed 5 px cut, small enough for the thin branch, removes its bumps but keeps all
+    # five on the thick trunk: a fixed length cannot suit both thicknesses
+    assert trace.measure(trace.prune_relative(raw, k=0.01, floor=5)[0], [0, 0, 0])["tips"] == 7
+
+    # spine counts survive renumbering and are reported per unbranched segment
+    rows, new = trace.renumber(pruned, return_map=True)
+    segs = trace.branch_segments(rows, {new[n]: c for n, c in spines.items() if n in new})
+    assert sum(s["spines"] for s in segs) == 7
+    side = max(segs, key=lambda s: -min(rows[s["to_node"] - 1][3], 0))  # ends lowest in y
+    assert side["spines"] == 2 and 58 < side["length_px"] < 62
+
+
+def test_relative_prune_keeps_a_forked_ending(tmp_path):
+    """If every branch at a junction is short, the longest stays: the dendrite ends there."""
+    lines = ["# fork", "1 3 0 0 0 3 -1"]
+    for i in range(2, 22):
+        lines.append(f"{i} 3 {(i - 1) * 2} 0 0 3 {i - 1}")  # 40 px stem
+    lines += ["22 3 42 2 0 1 21", "23 3 44 4 0 1 22", "24 3 42 -1 0 1 21"]  # 5.7 and 2.2 px arms
+    path = tmp_path / "fork.swc"
+    path.write_text("\n".join(lines) + "\n")
+    pruned, spines = trace.prune_relative(trace.read_swc(path), k=3)  # limit 9 px at node 21
+    assert pruned.n_nodes == 23 and sum(spines.values()) == 1
+
+
 def test_overlap_identical_and_shifted(tmp_path):
     a, _ = trace.keep_rooted_tree(trace.read_swc(write_two_trees(tmp_path / "a.swc")), SEED_XYZ, prune=0)
     assert trace.overlap(a, a, tol=1) == (1.0, 1.0)

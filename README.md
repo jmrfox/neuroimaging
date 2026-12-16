@@ -21,6 +21,7 @@ uv run --extra viz3d python -m neuroimaging.viz3d data/preprocessed_stitched.tif
 
 # Branching tree (SWC), traced two ways and compared, written to outputs/
 uv run --extra trace python -m neuroimaging.trace
+# kimimaro settings tuned for a cable model; every knob is an option (see --help and docs/design.md)
 
 # Show the tracings over the image (repeat --swc for several; works with --side-by-side)
 uv run --extra viz3d python -m neuroimaging.viz3d data/preprocessed_stitched.tif --swc outputs/pytube.swc --swc outputs/kimimaro.swc
