@@ -26,6 +26,12 @@ uv run --extra trace python -m neuroimaging.trace
 # Show the tracings over the image (repeat --swc for several; works with --side-by-side)
 uv run --extra viz3d python -m neuroimaging.viz3d data/preprocessed_stitched.tif --swc outputs/pytube.swc --swc outputs/kimimaro.swc
 
+# Check the tree by hand: delete wrong branches, add missed ones from PyTube's tracing.
+# Click a branch (red = what goes), D delete, shift+click a cyan guide line, A add, U undo,
+# S save (to outputs/neuron_cleaned.swc plus a .json log; the input is never overwritten),
+# Esc clear. The panel on the right has the same as buttons, plus the live counts.
+uv run --extra viz3d python -m neuroimaging.cleanup data/preprocessed_stitched.tif outputs/neuron.swc --guide outputs/pytube.swc
+
 # Tests
 uv run --extra viz3d --extra trace pytest
 ```
