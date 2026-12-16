@@ -1,7 +1,7 @@
 # Design notes: visualizing and tracing neuron morphology
 
 Status: draft, 2026-12-15. Built: first-look visualization, 3D viewer, neuron mask and
-surface mesh (section 4), SWC skeleton (section 5), hand clean-up (section 6).
+surface mesh (section 4), SWC skeleton (section 5), hand clean-up (section 6), branch radii (section 7).
 
 ## 1. The data
 
@@ -452,11 +452,130 @@ shift + click and A; S saved. Result: 139 tips, 137 branch points, 17,310 px (fr
 the middle of the left tile were left alone: they may be this cell's dendrites leaving
 the imaged volume, which only a person can judge.
 
-## 7. Next steps
+## 7. Branch radii from the image (built, decision D-9)
+
+The radii from tracing are the 3D distance from the centre line to the nearest mask
+edge. The stack is shallow in Z, so that edge is often above or below the branch rather
+than beside it. Cable models depend strongly on the radius: membrane area grows with it,
+and resistance along a branch with 1 / radius squared. So `neuroimaging.radii` measures
+it again, sideways in XY, from the image.
+
+```
+# best after the hand clean-up (section 6): neighbours' thick branches would skew it
+uv run python -m neuroimaging.radii outputs/cleaned.tif outputs/neuron_cleaned.swc \
+    --raw data/preprocessed_stitched.tif
+#   -> outputs/neuron_cleaned_radii.swc, .json report, _points.csv flags, _vs_distance.png
+#      (about 17 minutes with the blur range; --no-range for one blur value, about 8)
+uv run --extra viz3d python -m neuroimaging.viz3d data/preprocessed_stitched.tif \
+    --swc outputs/neuron_cleaned_radii.swc --swc-radii      # balls 2 x radius across, coloured by radius
+```
+
+**How.** At each point of the tree:
+1. Take the branch direction in XY from the points a few steps up and down the tree.
+2. Sample the brightness along a line across the branch, in the in-focus plane (the
+   brightest of the slices within 1 of the point, `--z-window`).
+3. Keep only the part from the central peak out to the first dip on each side, so a
+   neighbour beyond the dip is ignored. If one side merges with a neighbour, use the
+   other side, mirrored.
+4. Fit a model: a round branch of radius R, blurred sideways by the microscope, plus a
+   background level. **Where the camera saturated** (`--raw`: the source stack reaches
+   its maximum, 65535, there), or where the top is flat and a clipped model fits much
+   better, the model is cut off at the observed ceiling, so only the flanks below it
+   set the radius. A plain fit reads a clipped top as a wider branch: on synthetic
+   tubes clipped at 60% of their peak it overestimates by about 1.7 px; the clipped fit
+   is within 0.2 px.
+
+Points within 8 px of a branch point, or within 1.5 x the cell body's radius of the
+root, are not fitted: the line across would also cut the sister branch or the cell body.
+Radii are then smoothed along each unbranched stretch (a running median over about
+15 px), and gaps are filled from the stretch (at a branch's start, from the branch's own
+first values). **Around each branch point** no radius may exceed the parent branch's
+radius just upstream (the median over 10 to 30 px before the branch point), over 20 px
+downstream: sister branches that part at a shallow angle stay within the blur of each
+other for a while and would read as one wide branch.
+
+**Resolution limit.** A branch's profile only gets measurably wider than the blur once
+its radius is about 0.75 x the blur sigma (there, the width at half brightness is 10%
+over that of the blur alone): 1.73 px at the default blur. Below it, the fitted value is
+noise, so those points are flagged in `_points.csv` and reported at the limit.
+
+**The cell body** gets the radius of a disc with its area in XY: its edge along 72 rays
+from the root, at half-way between the background and the cell body's own brightness.
+Rays that run out along a dendrite (longer than 1.25 x the median ray) are cut back to
+the median.
+
+**Two assumptions, both uncertain until the microscope details are known:**
+
+- **Sideways blur** (`--psf-sigma`, default 2.3 px, as a Gaussian sigma; about 5.4 px
+  wide at half its peak), estimated by also fitting the blur on 1,500 points. At 2.8 px
+  every thickness class hits the resolution limit (the blur alone would explain all the
+  widths), so the true blur is probably below that.
+- **Shape of the profile** (`--model`). The default, `round`, takes a half-circle
+  profile: each in-focus pixel collects light through the branch's whole depth. That
+  holds when the blur along Z is much longer than the branch is thick. `flat` takes a
+  flat top: a thin, sharp cut. For the thickest trunks (radius 7 px and more) the truth
+  is likely between the two, since they are probably deeper than the Z blur; there the
+  round model reads high.
+
+**How much the answer depends on them** (median fitted radius on 1,500 points, in px;
+radii below the resolution limit reported at it):
+
+| Setting | Thin | Medium | Thick | All |
+|---|---|---|---|---|
+| round, blur 1.8 | 3.5 | 4.0 | 4.6 | 4.1 |
+| **round, blur 2.3 (default)** | **2.5** | **3.2** | **3.8** | **3.2** |
+| round, blur 2.8 | 2.2 (limit) | 2.2 (limit) | 2.3 | 2.2 |
+| flat, blur 2.3 | 2.2 | 2.8 | 3.2 | 2.8 |
+
+**Results on the real data** (`neuron_cleaned.swc`; z-scale 1; units px):
+
+| | Before (mask) | After (image, default) | Over blur 1.8 to 2.8 | Flat model |
+|---|---|---|---|---|
+| Radius: 10% / 25% / median / 75% / 90% | 1.7 / 2.5 / 3.0 / 3.6 / 4.1 | 1.7 / 2.2 / 3.2 / 4.4 / 5.5 | median 4.0 to 2.2 | median 2.7 |
+| Membrane area, dendrites | 339,500 px² | 381,200 px² (+12%) | 461,600 to 324,700 | 326,000 |
+| Volume, dendrites | 553,500 px³ | 778,600 px³ (+41%) | 1,068,300 to 562,800 | 575,000 |
+| Cell body radius | 8.1 | 16.9 (in XY; 22 of 72 directions cut as dendrite bases) | | |
+
+- How each point was handled:
+  - fitted: 83% (34% of all points with a clipped top, nearly all saturated);
+  - filled from their branch: 16%;
+  - old radius kept: 2%;
+  - capped at a branch point: 17%;
+  - below the resolution limit: 19%.
+- **Against the half-brightness width** (400 points, crossings interpolated): on profiles
+  that are not clipped, the half-width the fitted radius predicts is within 0.1 to 0.15 px
+  of the one measured, for thick and medium branches:
+  - medium: 3.30 predicted, 3.15 measured;
+  - thick: 3.48 predicted, 3.39 measured.
+
+  The rest of the gap comes from the profiles' shape: a narrower core and wider tails
+  than a Gaussian blur, which pulls the fit a little wide. In radius terms that is about
+  0.2 px. Thin branches are barely wider than the blur (measured 2.85 against 2.71 for
+  the blur alone), which is the resolution limit again. On clipped profiles the measured
+  half-width is itself too large (the lowered peak puts half-brightness lower down the
+  flanks): 4.1 to 4.2 measured against 3.6 predicted. That is why the earlier
+  half-brightness check (D-5) read thick branches wide.
+- **Taper.** Radius against distance from the cell body along the tree falls from about
+  4.5 px near the cell body to about 2.3 px at 600 to 800 px out.
+- **Remaining wide spots** (radius over 7 px, 2.6% of points): mostly real bright,
+  swollen stretches at the far end of the main left dendrite (25 to 30 px across in the
+  image), and the trunk bases next to the cell body.
+- **A hint about Z.** Where the fit gives large radii, the mask is only 3.5 slices deep.
+  If those thick dendrites are round, one Z step is about 2 XY pixels. This is only a
+  hint.
+
+**Limits:**
+- Two parallel branches closer together than the blur merge into one profile.
+- Thin radii depend on the assumed blur, and the thickest trunks on the model.
+- The cell body is not a sphere, and its Z size depends on the unknown Z spacing. Areas
+  are given with and without it.
+
+## 8. Next steps
 
 - [ ] Get voxel size and stitching details from the colleague.
 - [ ] Trace a reference in SNT.
 - [x] Prototype option A up to the mask and mesh.
 - [x] SWC skeleton (PyTube, kimimaro cross-check).
 - [x] Hand clean-up tool for the SWC.
-- [ ] Fit branch radii against the image (the mask-based radii are biased; section 5).
+- [x] Fit branch radii against the image (section 7).
+- [ ] Get the point-spread function (blur) and voxel size to pin down thin radii.

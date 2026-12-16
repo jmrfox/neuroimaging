@@ -32,6 +32,13 @@ uv run --extra viz3d python -m neuroimaging.viz3d data/preprocessed_stitched.tif
 # Esc clear. The panel on the right has the same as buttons, plus the live counts.
 uv run --extra viz3d python -m neuroimaging.cleanup data/preprocessed_stitched.tif outputs/neuron.swc --guide outputs/pytube.swc
 
+# Branch radii fitted to the image (for cable models), on the cleaned-up tree; writes
+# outputs/neuron_cleaned_radii.swc plus a .json report (with totals over a range of blur values),
+# per-point flags (.csv) and a radius-vs-distance plot; --raw finds where the camera saturated
+uv run python -m neuroimaging.radii outputs/cleaned.tif outputs/neuron_cleaned.swc --raw data/preprocessed_stitched.tif
+# ...and see the widths: balls 2 x radius across, coloured by radius
+uv run --extra viz3d python -m neuroimaging.viz3d data/preprocessed_stitched.tif --swc outputs/neuron_cleaned_radii.swc --swc-radii
+
 # Tests
 uv run --extra viz3d --extra trace pytest
 ```
