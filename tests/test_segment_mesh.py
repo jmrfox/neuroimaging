@@ -178,3 +178,18 @@ def test_mesh_decimation_and_files(result, tmp_path):
 def test_empty_mask_rejected():
     with pytest.raises(ValueError):
         meshmod.mask_to_mesh(np.zeros((4, 4, 4), bool))
+
+
+def test_tube_with_internal_void_gives_one_closed_piece():
+    # A thick solid tube with a hollow pocket inside, plus a separate speck.
+    vol = tube((24, 40, 80), (12, 20, 8), (12, 20, 72), 7)
+    zz, yy, xx = np.indices(vol.shape)
+    vol &= ~((zz - 12) ** 2 + (yy - 20) ** 2 + (xx - 40) ** 2 <= 3**2)  # enclosed void
+    vol[2:4, 2:4, 2:4] = True  # separate speck
+    m = meshmod.mask_to_mesh(vol, target_faces=3000)
+    info = meshmod.describe(m)
+    assert info["pieces"] == 1
+    assert info["watertight"]
+    assert m.volume > 0  # normals point out
+    every = meshmod.mask_to_mesh(vol, target_faces=None, keep_all=True)
+    assert meshmod.describe(every)["pieces"] == 2  # tube + speck; the void is filled, not a piece

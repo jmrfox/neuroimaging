@@ -9,6 +9,8 @@ at the bottom left switches to single slices, with a slider to step through Z.
 Optional overlays, from ``neuroimaging.segment`` and ``neuroimaging.mesh``:
     --mask outputs/mask.tif     the neuron mask, as a coloured labels layer
     --mesh outputs/neuron.ply   the surface mesh, as a surface layer
+    --swc outputs/pytube.swc    a traced tree (SWC) as lines; repeat for several, each
+                                gets its own colour (yellow, magenta, orange, white)
 Toggle each layer with the eye icon in the layer list to compare them.
 
     --side-by-side              (with --mesh) image on the left, mesh on the right,
@@ -29,6 +31,7 @@ GAMMA = 0.6  # same as viz.normalize: lifts faint processes
 COLORMAP = "magma"
 RENDERING = "mip"  # maximum intensity projection along each viewing ray
 MASK_COLOR = "lime"
+SWC_COLORS = ("yellow", "magenta", "orange", "white")
 
 
 def add_stack(viewer, stack: np.ndarray, z_scale: float = 1.0, downsample: int = 1, name: str = "stack"):
@@ -77,6 +80,31 @@ def add_mesh(viewer, vertices_zyx: np.ndarray, faces: np.ndarray, name: str = "m
     return viewer.add_surface((vertices_zyx, faces), name=name, colormap="cyan", opacity=0.8, shading="smooth")
 
 
+def read_swc_zyx(path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Read an SWC file; return node ids, parent ids and positions in (z, y, x) order.
+
+    SWC stores x, y, z; napari works in (z, y, x). Positions stay in the file's units
+    (here XY pixels, z already multiplied by the z-scale used when tracing).
+    """
+    rows = np.loadtxt(path, comments="#", ndmin=2)
+    if rows.size == 0:
+        return np.empty(0, int), np.empty(0, int), np.empty((0, 3))
+    return rows[:, 0].astype(int), rows[:, 6].astype(int), rows[:, [4, 3, 2]].astype(float)
+
+
+def add_swc(viewer, path, color: str = SWC_COLORS[0], name: str | None = None, width: float = 3.0):
+    """Draw an SWC tree as one line per parent-child link (a napari vectors layer)."""
+    ids, parents, zyx = read_swc_zyx(path)
+    index = {int(i): k for k, i in enumerate(ids)}
+    links = [(index[int(p)], k) for k, p in enumerate(parents) if int(p) in index]
+    vectors = np.zeros((len(links), 2, 3))
+    for row, (a, b) in enumerate(links):
+        vectors[row, 0] = zyx[a]
+        vectors[row, 1] = zyx[b] - zyx[a]  # napari vectors are (start, direction)
+    return viewer.add_vectors(vectors, name=name or Path(path).stem, edge_color=color, edge_width=width,
+                              vector_style="line")
+
+
 def side_by_side(viewer, mesh_layer) -> None:
     """Show the mesh in its own panel to the right of everything else, in napari's grid mode.
 
@@ -95,10 +123,11 @@ def side_by_side(viewer, mesh_layer) -> None:
 
 def view(stack: np.ndarray, z_scale: float = 1.0, downsample: int = 1, show: bool = True,
          mask: np.ndarray | None = None, mesh: tuple[np.ndarray, np.ndarray] | None = None,
-         split: bool = False):
+         split: bool = False, swcs: list | None = None):
     """Open a napari window showing ``stack`` in 3D (plus optional mask and mesh); return the viewer.
 
     ``split`` (needs ``mesh``) shows the image and the mesh side by side; see ``side_by_side``.
+    ``swcs`` are SWC paths drawn as lines; with ``split`` they join the image's panel.
     """
     if split and mesh is None:
         raise ValueError("side-by-side view needs a mesh")
@@ -108,6 +137,8 @@ def view(stack: np.ndarray, z_scale: float = 1.0, downsample: int = 1, show: boo
     add_stack(viewer, stack, z_scale=z_scale, downsample=downsample)
     if mask is not None:
         add_mask(viewer, mask, z_scale=z_scale, downsample=downsample)
+    for i, swc in enumerate(swcs or []):
+        add_swc(viewer, swc, color=SWC_COLORS[i % len(SWC_COLORS)])
     if mesh is not None:
         mesh_layer = add_mesh(viewer, *mesh)
         if split:
@@ -127,6 +158,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--mesh", type=Path, help="surface mesh .ply/.stl/.obj (from neuroimaging.mesh) to show")
     parser.add_argument("--side-by-side", action="store_true",
                         help="image (and mask) on the left, mesh on the right, one shared camera; needs --mesh")
+    parser.add_argument("--swc", type=Path, action="append", default=[],
+                        help="traced tree (SWC) to draw as lines; repeat for several")
     args = parser.parse_args(argv)
     if args.side_by_side and not args.mesh:
         parser.error("--side-by-side needs --mesh")
@@ -146,7 +179,7 @@ def main(argv: list[str] | None = None) -> None:
         print(f"mesh {len(mesh[0]):,} vertices, {len(mesh[1]):,} triangles (made with its own --z-scale)")
     print(f"stack {stack.shape} {stack.dtype}; opening napari viewer")
     view(stack, z_scale=args.z_scale, downsample=args.downsample, mask=mask, mesh=mesh,
-         split=args.side_by_side)
+         split=args.side_by_side, swcs=args.swc)
     napari.run()
 
 

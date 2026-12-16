@@ -107,3 +107,34 @@ def test_side_by_side_needs_mesh():
 
     with pytest.raises(SystemExit):
         main(["missing.tif", "--side-by-side"])
+
+
+def _write_swc(path):
+    # root at (x 1, y 2, z 3), two children
+    path.write_text("# test\n1 1 1 2 3 1 -1\n2 3 5 2 3 1 1\n3 3 1 6 3 1 1\n")
+    return path
+
+
+def test_swc_layer_draws_one_line_per_link(tmp_path):
+    from neuroimaging.viz3d import add_swc, read_swc_zyx
+
+    path = _write_swc(tmp_path / "t.swc")
+    ids, parents, zyx = read_swc_zyx(path)
+    assert np.allclose(zyx[0], (3, 2, 1))  # (z, y, x)
+    layer = add_swc(ViewerModel(), path, color="magenta")
+    assert layer.data.shape == (2, 2, 3)
+    assert np.allclose(layer.data[0, 0], (3, 2, 1))  # starts at the root
+    assert np.allclose(layer.data[0, 1], (0, 0, 4))  # direction to child 2 (x + 4)
+
+
+def test_side_by_side_keeps_swc_with_image(tmp_path):
+    from neuroimaging.viz3d import add_mesh, add_swc, side_by_side
+
+    viewer = ViewerModel()
+    add_stack(viewer, make_stack())
+    swc = add_swc(viewer, _write_swc(tmp_path / "t.swc"))
+    mesh = add_mesh(viewer, *_box_zyx())
+    side_by_side(viewer, mesh)
+    layers = list(viewer.layers)
+    assert viewer.grid.actual_shape(layers) == (1, 2)
+    assert viewer.grid.position(layers.index(swc), layers) == (0, 0)
