@@ -1,7 +1,7 @@
 # Design notes: visualizing and tracing neuron morphology
 
 Status: draft, 2026-12-15. Built: first-look visualization, 3D viewer, neuron mask and
-surface mesh (section 4), SWC skeleton (section 5).
+surface mesh (section 4), SWC skeleton (section 5), hand clean-up (section 6).
 
 ## 1. The data
 
@@ -394,14 +394,69 @@ the voxel size is known) before modelling. Not fixed here.
 
 ### Next
 
-A napari tool to delete wrong branches by hand and save a corrected SWC (D-6).
-A hand-traced reference in SNT would settle which of PyTube's extra branches are real.
-Restricting PyTube's tree to the mask plus the branches it adds at mask tips would
-combine the strengths of both, but that is a separate step.
+A hand-traced reference (with the clean-up tool below, or SNT) would settle which of
+PyTube's extra branches are real. Restricting PyTube's tree to the mask plus the branches
+it adds at mask tips would combine the strengths of both, but that is a separate step.
 
-## 6. Next steps
+## 6. Hand clean-up of the SWC (built, decision D-6)
+
+Automatic tracing plus a quick check by hand is the usual practice for single cells. The
+clean-up tool is that check: the tuned kimimaro tree is structurally good but still has
+neighbouring cells' branches and misses some branches PyTube reaches. A tree checked by
+hand also serves as a reference for scoring the automatic tracers later.
+
+```
+uv run --extra viz3d python -m neuroimaging.cleanup data/preprocessed_stitched.tif outputs/neuron.swc \
+    --guide outputs/pytube.swc [--mask outputs/mask.tif] [--out outputs/neuron_cleaned.swc]
+```
+
+The tree is yellow over the image, the guide (PyTube) thin cyan. A *branch* is an
+unbranched stretch, from a branch point (or the cell body) to the next branch point or tip.
+
+| Do | How |
+|---|---|
+| Select a branch | click it: it turns red with everything beyond it (further from the cell body); the panel says how much a delete removes |
+| Delete it and all beyond it | D (or Delete, Backspace) |
+| Select a guide branch | shift + click a cyan line: it turns green, with the link it would get |
+| Add it to the tree | A: attached at the tree point nearest to where it leaves the tree; parts lying on the tree already are skipped |
+| Undo | U (or Ctrl+Z), any number of steps |
+| Save | S: a valid SWC (ids 1..N, cell body first, parents before children) and a JSON log of the edits beside it |
+| Clear the selection | Escape |
+
+The same actions are buttons in the panel on the right, which also shows tips, branch
+points, total length and edits (with the starting values), and "not saved" until saved.
+The input is never overwritten, and the cell body cannot be deleted.
+
+Design: the editing logic (`swc_edit.py`) has no napari in it and is tested on its own;
+`cleanup.py` only draws, picks and binds keys. A click is turned into a line through the
+3D view (napari gives the click's position and viewing direction); the tree point nearest
+that line, within `--pick-tol` px (default 6), is picked, and among points about equally
+close, the one nearest the viewer. A click that moves is a rotation, not a pick.
+
+Limits:
+- A guide branch can be added only if it comes within `--max-gap` px (default 15) of the
+  tree. PyTube's tracing is itself broken into pieces with gaps, so a long missed branch
+  is added piece by piece outward, and pieces beyond the gap need a larger `--max-gap`.
+- Added branches take PyTube's positions and radii as they are; deleting is per branch
+  (to shorten a branch, delete it and add the right part from the guide).
+- The keys belong to the window, but in napari the selected layer's own keys come
+  first: the tool starts with its "tree" layer selected. The mask layer, if selected,
+  uses Ctrl+Z for its own undo; U still works.
+
+Checked on the real stack (2026-12-16) with real mouse clicks and key presses: one click
+selected the bottom-left neighbour cluster (branch 959: 1,965 px, 13 tips, including a
+line to the image's bottom edge), D deleted it; a delete then U restored it exactly; two
+PyTube branches in the top-right of the right tile (138 and 42 px) were added with
+shift + click and A; S saved. Result: 139 tips, 137 branch points, 17,310 px (from 150,
+149, 19,094), reloaded in navis and `viz3d --swc`. The lines reaching the bottom edge in
+the middle of the left tile were left alone: they may be this cell's dendrites leaving
+the imaged volume, which only a person can judge.
+
+## 7. Next steps
 
 - [ ] Get voxel size and stitching details from the colleague.
 - [ ] Trace a reference in SNT.
 - [x] Prototype option A up to the mask and mesh.
 - [x] SWC skeleton (PyTube, kimimaro cross-check).
+- [x] Hand clean-up tool for the SWC.
+- [ ] Fit branch radii against the image (the mask-based radii are biased; section 5).
