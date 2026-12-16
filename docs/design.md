@@ -1,7 +1,7 @@
 # Design notes: visualizing and tracing neuron morphology
 
 Status: draft, 2026-12-15. Built: first-look visualization, 3D viewer, neuron mask and
-surface mesh (section 4). Next: SWC skeleton (section 5).
+surface mesh (section 4), SWC skeleton (section 5).
 
 ## 1. The data
 
@@ -239,15 +239,110 @@ Where it falls short (check these in the viewer):
 
 Raising the high threshold from 99.5 to 99.8 did not change the kept piece.
 
-## 5. Next: SWC skeleton (second pull request)
+## 5. SWC skeleton (built)
 
-PyTube traces `outputs/cleaned.tif`, not the raw file, so its automatic threshold is
-not thrown off by the padding. kimimaro skeletonizes `outputs/mask.tif` as a second
-opinion. `segment.json` gives both the cell-body seed point.
+Step C of the plan: turn the neuron into a branching tree (an **SWC** file: one line
+per point, with its position, radius and parent point), rooted at the cell body, traced
+two independent ways so they can check each other.
+
+### How to run
+
+```
+# after neuroimaging.pipeline (needs outputs/cleaned.tif, mask.tif, segment.json); about 6.5 minutes
+uv run --extra trace python -m neuroimaging.trace [--z-scale <Z step / XY pixel size>]
+
+# draw tracings over the image; repeat --swc for several (yellow, magenta, orange, white)
+uv run --extra viz3d python -m neuroimaging.viz3d data/preprocessed_stitched.tif \
+    --swc outputs/pytube.swc --swc outputs/kimimaro.swc
+# with the mesh beside it: the tracings join the image's panel
+uv run --extra viz3d python -m neuroimaging.viz3d data/preprocessed_stitched.tif \
+    --swc outputs/neuron.swc --mesh outputs/neuron.ply --side-by-side
+```
+
+Files in `outputs/`: `pytube_raw.swc` and `kimimaro_raw.swc` (straight from each tracer),
+`pytube.swc` and `kimimaro.swc` (cleaned trees), `neuron.swc` (a copy of the main one),
+`sholl.png` and `trace.json` (measurements, comparison, settings, timings). Coordinates
+are (x, y, z) in XY pixels with z multiplied by `--z-scale`, the same as the mesh.
+
+### The two tracers
+
+- **PyTube** (main tracer in the plan; Bioinformatics 2026, a Python version of
+  neuTube) follows bright tubes in `cleaned.tif`. It is not on PyPI (the name `pytube`
+  there is an unrelated YouTube downloader), and it needs numpy < 2 and scipy < 1.15,
+  which clash with this project. So it runs in its own isolated environment through
+  `uvx`, pinned to one commit of its GitHub repository, and built on first use (about
+  40 s; needs the Visual Studio C++ compiler on Windows, which this machine has). Its
+  `pyneutube-trace` command exits with an error status even on success (its `main()`
+  returns an object), so the wrapper calls `main()` directly. PyTube has no voxel-size
+  setting, so for `--z-scale` other than 1 the image is stretched in Z first.
+- **kimimaro** (cross-check) skeletonizes `mask.tif` with the TEASAR method: it walks
+  along the middle of the mask from a root and adds the longest path to an untouched
+  part, again and again. `--teasar-scale` and `--teasar-const` control how short a side
+  branch it still picks up.
+
+### Clean-up (navis), the same for both
+
+Keep only the tree touching the cell body (PyTube also traces other cells and noise as
+separate trees), root it at the point nearest the seed from `segment.json`, prune side
+spurs under 20 px (`--prune`; that also drops spines and the short stubs that
+skeletonizing leaves, which would otherwise count as branches), smooth positions along
+branches over 5 points (`--smooth`; takes out voxel-step zig-zags that add false
+length), and renumber points 1..N with every parent before its children.
+
+### Results on the real stack (`--z-scale 1`, 2026-12-15)
+
+| | PyTube on cleaned.tif | kimimaro on mask.tif |
+|---|---|---|
+| Time | 2.3 min | 4.1 min |
+| Total branch length ("cable") | 35,900 px | 21,300 px |
+| Branch points | 220 | 284 |
+| Tips | 244 | 286 |
+| Separate trees in its raw output | 11 (94% of the cable is in the cell's tree) | 1 |
+| Root distance from the seed | 4.2 px | 1.0 px |
+| Share of its cable within 5 px of the other tracing | 54% | 91% |
+
+Lengths are in pixels until the voxel size is known. Settings matter: with spurs pruned
+only under 10 px and no smoothing, kimimaro gave 27,400 px, 460 branch points and 464
+tips (mostly stubs and spines), and PyTube 38,100 px.
+
+The Sholl profiles (branch crossings on spheres of growing radius around the cell
+body, `sholl.png`) have the same shape: a peak at about 230 px from the cell body,
+a second bump near 1,000 px. PyTube's curve sits higher throughout, by its extra cable.
+
+**Where they agree.** Nearly all of kimimaro's tree (91%) lies along PyTube's: the main
+dendrites, the cell body and the right-side branches are traced the same way by both.
+
+**Where they differ, and what is wrong with each:**
+
+- *PyTube finds branches the mask missed.* It traces the bright branches in the
+  top-right corner of the right tile, which the mask (and so kimimaro) leaves out.
+- *PyTube also traces things it should not.* Only 56% of its cable lies inside the
+  mask (allowing 2 px). The rest mixes real missed branches with:
+  - false joins: short bridges between neighbouring parallel branches (clear in the
+    top-right close-up);
+  - the beaded fibre of another cell in the top-left of the left tile, which it
+    attaches to the tree;
+  - long lines through dark areas, some on faint fibres, some on what looks like noise.
+- *kimimaro inherits the mask's errors*: it misses the top-right branches and keeps the
+  neighbouring-cell branches the mask kept in the bottom-left of the left tile. Its
+  branch-point count is still somewhat inflated by short side stubs that survive the
+  20 px prune.
+
+**Main SWC: kimimaro** (`neuron.swc`; `--main pytube` switches). Its errors are the
+mask's, which are known and visible in the viewer, and almost all of it is confirmed
+by PyTube. PyTube's extra 40% of cable cannot be separated into real and false parts
+without a hand-checked reference, so its totals and Sholl counts would be inflated by
+an unknown amount. PyTube is the better guide to *where the mask is missing branches*.
+
+### Next
+
+A hand-traced reference in SNT would settle which of PyTube's extra branches are real.
+Restricting PyTube's tree to the mask plus the branches it adds at mask tips would
+combine the strengths of both, but that is a separate step.
 
 ## 6. Next steps
 
 - [ ] Get voxel size and stitching details from the colleague.
 - [ ] Trace a reference in SNT.
 - [x] Prototype option A up to the mask and mesh.
-- [ ] SWC skeleton (PyTube, kimimaro cross-check).
+- [x] SWC skeleton (PyTube, kimimaro cross-check).
