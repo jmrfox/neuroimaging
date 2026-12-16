@@ -138,3 +138,15 @@ def test_side_by_side_keeps_swc_with_image(tmp_path):
     layers = list(viewer.layers)
     assert viewer.grid.actual_shape(layers) == (1, 2)
     assert viewer.grid.position(layers.index(swc), layers) == (0, 0)
+
+
+def test_swc_radii_draws_one_ball_per_point_sized_by_radius(tmp_path):
+    from neuroimaging.viz3d import add_swc_radii
+
+    path = tmp_path / "r.swc"
+    path.write_text("1 1 5 6 2 4.0 -1\n2 3 6 6 2 1.5 1\n3 3 7 6 2 2.5 2\n")
+    viewer = ViewerModel()
+    layer = add_swc_radii(viewer, path)
+    assert len(layer.data) == 3
+    assert np.allclose(layer.data[0], [2, 6, 5]), "(z, y, x)"
+    assert np.allclose(np.asarray(layer.size).ravel()[:3], [8.0, 3.0, 5.0]), "diameter = 2 x radius"

@@ -11,6 +11,9 @@ Optional overlays, from ``neuroimaging.segment`` and ``neuroimaging.mesh``:
     --mesh outputs/neuron.ply   the surface mesh, as a surface layer
     --swc outputs/pytube.swc    a traced tree (SWC) as lines; repeat for several, each
                                 gets its own colour (yellow, magenta, orange, white)
+    --swc-radii                 also draw each SWC's thickness: every point as a ball as
+                                wide as its radius (2 x radius), coloured by radius, to
+                                compare widths with the image
 Toggle each layer with the eye icon in the layer list to compare them.
 
     --side-by-side              (with --mesh) image on the left, mesh on the right,
@@ -105,6 +108,16 @@ def add_swc(viewer, path, color: str = SWC_COLORS[0], name: str | None = None, w
                               vector_style="line")
 
 
+def add_swc_radii(viewer, path, name: str | None = None, opacity: float = 0.35):
+    """Draw an SWC's thickness: one ball per point, 2 x radius across, coloured by radius."""
+    rows = np.loadtxt(path, comments="#", ndmin=2)
+    zyx, radius = rows[:, [4, 3, 2]].astype(float), rows[:, 5].astype(float)
+    return viewer.add_points(zyx, name=name or f"{Path(path).stem} radii", size=2 * radius,
+                             features={"radius": radius}, face_color="radius", face_colormap="viridis",
+                             border_width=0, opacity=opacity, shading="spherical",
+                             face_contrast_limits=(0.0, 8.0))  # same colours for any file: 0 to 8 px
+
+
 def side_by_side(viewer, mesh_layer) -> None:
     """Show the mesh in its own panel to the right of everything else, in napari's grid mode.
 
@@ -123,7 +136,7 @@ def side_by_side(viewer, mesh_layer) -> None:
 
 def view(stack: np.ndarray, z_scale: float = 1.0, downsample: int = 1, show: bool = True,
          mask: np.ndarray | None = None, mesh: tuple[np.ndarray, np.ndarray] | None = None,
-         split: bool = False, swcs: list | None = None):
+         split: bool = False, swcs: list | None = None, swc_radii: bool = False):
     """Open a napari window showing ``stack`` in 3D (plus optional mask and mesh); return the viewer.
 
     ``split`` (needs ``mesh``) shows the image and the mesh side by side; see ``side_by_side``.
@@ -138,6 +151,8 @@ def view(stack: np.ndarray, z_scale: float = 1.0, downsample: int = 1, show: boo
     if mask is not None:
         add_mask(viewer, mask, z_scale=z_scale, downsample=downsample)
     for i, swc in enumerate(swcs or []):
+        if swc_radii:
+            add_swc_radii(viewer, swc)
         add_swc(viewer, swc, color=SWC_COLORS[i % len(SWC_COLORS)])
     if mesh is not None:
         mesh_layer = add_mesh(viewer, *mesh)
@@ -160,6 +175,8 @@ def main(argv: list[str] | None = None) -> None:
                         help="image (and mask) on the left, mesh on the right, one shared camera; needs --mesh")
     parser.add_argument("--swc", type=Path, action="append", default=[],
                         help="traced tree (SWC) to draw as lines; repeat for several")
+    parser.add_argument("--swc-radii", action="store_true",
+                        help="also draw each SWC's thickness (balls 2 x radius across, coloured by radius)")
     args = parser.parse_args(argv)
     if args.side_by_side and not args.mesh:
         parser.error("--side-by-side needs --mesh")
@@ -179,7 +196,7 @@ def main(argv: list[str] | None = None) -> None:
         print(f"mesh {len(mesh[0]):,} vertices, {len(mesh[1]):,} triangles (made with its own --z-scale)")
     print(f"stack {stack.shape} {stack.dtype}; opening napari viewer")
     view(stack, z_scale=args.z_scale, downsample=args.downsample, mask=mask, mesh=mesh,
-         split=args.side_by_side, swcs=args.swc)
+         split=args.side_by_side, swcs=args.swc, swc_radii=args.swc_radii)
     napari.run()
 
 
