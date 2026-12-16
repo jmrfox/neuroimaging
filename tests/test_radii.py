@@ -27,7 +27,10 @@ def tube_volume(radius, crossing_at=None, cross_radius=3.0):
 
 
 def image(vol, blur_xy, blur_z, seed=0):
+    """Blurred like a microscope, scaled to a peak of 1000 over a background of 100, with
+    noise of 10 (the real stack's branches stand well clear of its noise too)."""
     v = ndi.gaussian_filter(vol, (blur_z, blur_xy, blur_xy)) if blur_xy else vol
+    v = v / v.max()
     return v * 1000 + np.random.default_rng(seed).normal(0, 10, v.shape).astype(np.float32) + 100
 
 
@@ -80,16 +83,79 @@ def test_crossing_branch_does_not_inflate_the_width(tmp_path):
     assert near.max() < np.median(far) + 0.7, f"near the crossing: max {near.max():.2f}, elsewhere {np.median(far):.2f}"
 
 
-def test_tube_thinner_than_the_blur_reads_as_about_the_blur_limit(tmp_path):
-    """The blur limit: a tube of radius 0.6 px under 2.3 px blur cannot be resolved; it
-    reads as thin (about 2 px at most), never below the floor."""
+def test_tube_thinner_than_the_blur_is_flagged_and_reported_at_the_resolution_limit(tmp_path):
+    """The blur limit: a tube of radius 0.6 px under 2.3 px blur cannot be resolved. Its
+    points are flagged and reported at the resolution limit (about 0.75 x the blur)."""
     tree = straight_tree(tmp_path)
-    new, info, _ = radii.measure_radii(image(tube_volume(0.6), 2.3, 8), tree, psf_sigma=2.3, min_radius=1.0,
-                                       log=lambda *_: None)
+    limit = radii.resolution_limit(2.3)
+    assert 1.6 < limit < 1.9
+    new, info, _ = radii.measure_radii(image(tube_volume(0.6), 2.3, 8), tree, psf_sigma=2.3, log=lambda *_: None)
     r = fitted_along(tree, new)
-    assert r.min() >= 1.0
-    assert np.median(r) < 2.5
-    assert 0 <= info["share_at_min_radius_after_smoothing"] <= 1
+    assert r.min() >= limit - 1e-9 and np.median(r) < 2.5
+    assert info["share_below_resolution_limit"] > 0.5
+    # a resolved tube is not flagged
+    _, info3, _ = radii.measure_radii(image(tube_volume(3.0), 2.3, 8), tree, psf_sigma=2.3, log=lambda *_: None)
+    assert info3["share_below_resolution_limit"] < 0.05
+
+
+@pytest.mark.parametrize("use_mask", [True, False])
+def test_saturated_tube_is_not_read_too_wide(tmp_path, use_mask):
+    """The camera clips the top of a bright branch at 60% of its peak. A plain fit reads the
+    flat top as a wider branch; the clipped model recovers the radius, both when the
+    saturated pixels are known (``saturated``) and from the flat top alone."""
+    tree = straight_tree(tmp_path)
+    clean = image(tube_volume(4.5), 2.3, 8)
+    ceiling = 100 + 0.6 * (clean.max() - 100)
+    img = np.minimum(clean, ceiling)
+    new, info, _ = radii.measure_radii(img, tree, psf_sigma=2.3, saturated=(img >= ceiling) if use_mask else None,
+                                       log=lambda *_: None)
+    assert np.median(fitted_along(tree, new)) == pytest.approx(4.5, abs=0.4)
+    assert info["share_clipped_top"] > 0.5
+
+
+def test_branch_points_are_capped_at_the_parent_radius(tmp_path):
+    """A parent of radius 2 splits into two children whose first stretch reads 5 (their
+    profiles merge with each other): within 20 px of the branch point they are capped at
+    2; further out they keep their own values."""
+    lines, nid = [], 0
+
+    def add(xyz, parent):
+        nonlocal nid
+        nid += 1
+        lines.append(f"{nid} {1 if parent < 0 else 3} {xyz[0]} {xyz[1]} 5 1 {parent}")
+        return nid
+
+    prev = add((0, 50), -1)
+    for x in range(1, 61):
+        prev = add((x, 50), prev)
+    junction = prev
+    for dy in (1, -1):
+        p = junction
+        for k in range(1, 51):
+            p = add((60 + k, 50 + dy * 0.3 * k), p)
+    path = tmp_path / "y.swc"
+    path.write_text("\n".join(lines) + "\n")
+    tree = Tree.read(path)
+    ed = SwcEditor(tree)
+    r = {n: (2.0 if tree.xyz[n][0] <= 60 else 5.0) for n in ed.alive}
+    capped = radii.cap_at_junctions(tree, ed.alive, ed.root, r)
+    dist = {n: np.linalg.norm(tree.xyz[n][:2] - tree.xyz[junction][:2]) for n in ed.alive}
+    assert all(r[n] == 2.0 for n in ed.alive if tree.xyz[n][0] > 60 and dist[n] <= 19)
+    assert all(r[n] == 5.0 for n in ed.alive if tree.xyz[n][0] > 60 and dist[n] > 21)
+    assert len(capped) > 30
+
+
+def test_cell_body_leaves_out_dendrite_bases():
+    """A round cell body of radius 15 with two thick, brighter dendrites leaving it: the
+    measured radius stays near 15."""
+    yy, xx = np.mgrid[0:200, 0:200]
+    plane = np.where(np.hypot(xx - 100, yy - 100) <= 15, 1000.0, 50.0)
+    plane[(np.abs(yy - 100) <= 6) & (xx < 100)] = 1500.0  # thick trunk to the left
+    plane[(np.abs(xx - 100) <= 4) & (yy > 100)] = 1200.0  # another one downwards
+    plane = ndi.gaussian_filter(plane, 1.5)
+    soma = radii.soma_rays(plane, (100, 100))
+    assert soma["radius"] == pytest.approx(15, abs=1.0)
+    assert soma["n_cut"] >= 4
 
 
 def test_write_reload_and_area_volume(tmp_path):
