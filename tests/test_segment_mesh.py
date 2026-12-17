@@ -232,3 +232,131 @@ def test_float_stack_with_negative_background():
     assert found > 0.6, f"only {found:.0%} of the neuron is in the mask"
     near_truth = ndi.binary_dilation(truth, iterations=3)
     assert (res.mask & ~near_truth).sum() < 0.05 * res.mask.sum()
+
+
+# --- padding fill before the tube filter --------------------------------------------
+
+
+def edge_tube(noise=0.0):
+    """A tube along X whose centre line is the last valid slice (z 11), as registration leaves it."""
+    shape = (24, 40, 96)
+    whole = ndi.gaussian_filter(tube(shape, (11, 20, 0), (11, 20, 95), 1.5).astype(np.float32), 0.7) * 30
+    whole += noise * np.random.default_rng(0).standard_normal(shape).astype(np.float32)
+    valid = np.zeros(shape, bool)
+    valid[:12] = True
+    return whole, np.where(valid, whole, 0).astype(np.float32), valid
+
+
+def test_fill_padding_mirrors_the_data_and_keeps_valid_voxels():
+    _, cut, valid = edge_tube(noise=1.0)
+    filled = seg.fill_padding(cut, valid)
+    assert np.array_equal(filled[valid], cut[valid])
+    # The edge slice is the mirror plane: slice 12 = slice 10, slice 13 = slice 9, ...
+    for k in range(1, 12):
+        assert np.array_equal(filled[11 + k], cut[11 - k])
+    # Further out than the data is deep there is nothing to mirror: nearest valid value.
+    assert np.array_equal(filled[23], cut[11])
+
+
+def test_fill_padding_without_padding_changes_nothing():
+    img = np.random.default_rng(0).standard_normal((6, 8, 10)).astype(np.float32)
+    assert np.array_equal(seg.fill_padding(img, np.ones(img.shape, bool)), img)
+
+
+def test_tube_on_the_padding_edge_keeps_its_response():
+    whole, cut, valid = edge_tube()
+    line = (11, 20, slice(15, 80))
+    sigmas = (1.0, 2.0, 3.0)
+    want = np.median(seg.tubeness(whole, sigmas)[line])
+    with_zeros = np.median(seg.tubeness(cut, sigmas)[line])
+    filled = np.median(seg.tubeness(seg.fill_padding(cut, valid), sigmas)[line])
+    assert with_zeros < 0.9 * want  # the problem: the zero step weakens the filter
+    assert abs(filled - want) < 0.05 * want
+
+
+def test_padding_edge_without_a_tube_gives_no_response():
+    # The fill must not draw lines along the edge: plain noise stays as weak there as inside.
+    rng = np.random.default_rng(0)
+    valid = np.ones((24, 48, 64), bool)
+    valid[14:] = False
+    img = np.where(valid, rng.standard_normal(valid.shape), 0).astype(np.float32)
+    tube_resp = seg.tubeness(seg.fill_padding(img, valid), (1.0, 2.0, 3.0))
+    assert np.percentile(tube_resp[13], 99) < 1.5 * np.percentile(tube_resp[6:9], 99)
+
+
+def test_mask_follows_a_branch_along_the_padding_edge():
+    # Cell body inside the data, one branch leaving it along the last valid slice.
+    shape = (24, 48, 128)
+    body, end = (11, 24, 20), (11, 24, 120)
+    zz, yy, xx = np.indices(shape)
+    truth = (zz - 11) ** 2 + (yy - 24) ** 2 + (xx - 20) ** 2 <= 5**2
+    truth |= tube(shape, body, end, 1.5)
+    img = 1000 + 60 * np.random.default_rng(0).standard_normal(shape)
+    img += ndi.gaussian_filter(truth.astype(np.float32), 0.7) * 1500
+    img = np.clip(img, 1, 65535).astype(np.uint16)
+    img[12:] = 0
+    res = seg.segment(img, seg.Params(seed=body, min_tile_area=100), log=lambda *_: None)
+    assert res.mask[9:12, 22:27, 112:118].any(), "the branch on the padding edge is cut short"
+    assert not res.mask[12:].any() and np.all(res.tubeness[12:] == 0) and np.all(res.cleaned[12:] == 0)
+
+
+# --- tilted padding is one tile, not a staircase of them ----------------------------
+
+
+def tilted_valid(shape=(40, 60, 240), step=24):
+    """Registration tilt: the last valid slice drops by one every ``step`` columns."""
+    zz, _, xx = np.indices(shape)
+    return zz <= 34 - xx // step
+
+
+def test_tilted_padding_is_one_tile():
+    assert seg.infer_tiles(tilted_valid(), min_area=100).max() == 1
+
+
+def test_tilted_tiles_stay_separate_from_each_other():
+    # Two tiles, both tilted, ranges 8 slices apart at the seam: still two tiles.
+    valid = tilted_valid()
+    valid[:8, :, 120:] = False
+    tiles = seg.infer_tiles(valid, min_area=100)
+    assert tiles.max() == 2
+    assert len(np.unique(tiles[:, :120])) == 1 and len(np.unique(tiles[:, 120:])) == 1
+
+
+def test_branch_keeps_its_brightness_across_tilted_padding():
+    # A thick bright branch along a narrow step of the tilt fills much of that step. Read
+    # as its own tile, the step's "noise" was the branch itself, and the branch was divided away.
+    valid = tilted_valid()
+    branch = np.zeros(valid.shape, bool)
+    branch[20:30, 10:50, 52:68] = True
+    img = np.random.default_rng(0).standard_normal(valid.shape) + 30.0 * branch
+    img = np.where(valid, img, 0).astype(np.float32)
+    clean = seg.flatten_background(img, valid, seg.infer_tiles(valid, min_area=100), block=64)
+    assert np.median(clean[branch]) > 20
+
+
+# --- background noise where the neuron is dense -------------------------------------
+
+
+@pytest.mark.parametrize("share", [0.0, 0.1, 0.3])
+def test_background_noise_ignores_the_neuron(share):
+    # A block packed with dendrites: the bright voxels are cell, not background noise.
+    values = np.random.default_rng(0).normal(5.0, 2.0, 4000)
+    bright = int(share * values.size)
+    values[:bright] += np.linspace(20, 120, bright)
+    background, noise = seg._background_and_noise(values)
+    assert abs(background - 5.0) < 0.2
+    assert abs(noise - 2.0) < 0.2
+
+
+def test_branch_is_not_dimmed_where_the_neuron_is_dense():
+    # Two equally bright branches: one alone, one among many. Same brightness afterwards.
+    shape = (4, 128, 256)
+    img = np.random.default_rng(0).standard_normal(shape)
+    img[:, 60:66, 20:120] += 40  # alone
+    for y in range(8, 120, 12):  # one branch every 12 rows: a third to a half of the block
+        img[:, y:y + 5, 150:250] += 40
+    img = (img + 100).astype(np.float32)
+    valid = np.ones(shape, bool)
+    clean = seg.flatten_background(img, valid, seg.infer_tiles(valid), block=64)
+    alone, dense = np.median(clean[:, 62, 40:100]), np.median(clean[:, 70, 170:230])
+    assert abs(alone - dense) < 0.15 * alone
