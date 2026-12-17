@@ -5,6 +5,8 @@ Run from the repo root:
 
 Steps (each one prints what it chose):
   1. Valid-data mask: voxels that are exactly 0 are stitching padding ("no data").
+     Negative voxels are data: a background-subtracted float stack has a background
+     around 0, so half of it is below 0.
   2. Per-tile background flattening. Tiles are inferred from the padding layout (each
      tile covers its own range of Z slices), then each tile's slices are shifted to a
      background of 0 and scaled so their noise has spread 1. The result is in "noise
@@ -19,6 +21,7 @@ Steps (each one prints what it chose):
 
 Writes to ``outputs/`` (or ``--out``):
   cleaned.tif   flattened image, uint16, 0 = background or padding, CLEANED_UNITS per noise unit
+                (fewer if the brightest voxel would clip; segment.json has the value used)
   tubeness.tif  filter response, float32
   mask.tif      the neuron, uint8 0/1
   segment.json  every parameter used and summary numbers, for the next steps
@@ -41,7 +44,7 @@ from skimage.filters import apply_hysteresis_threshold, sato
 
 from neuroimaging.viz import load_stack
 
-CLEANED_UNITS = 1000  # cleaned.tif stores noise units x 1000 as uint16
+CLEANED_UNITS = 1000  # cleaned.tif stores noise units x 1000 as uint16 (see cleaned_units)
 FULL_CONNECTIVITY = np.ones((3, 3, 3), dtype=bool)  # 26-neighbour: diagonal touches count
 
 
@@ -132,7 +135,7 @@ def flatten_background(stack: np.ndarray, valid: np.ndarray, tiles: np.ndarray, 
         y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
         sub_cols = cols[y0:y1, x0:x1]
         tile_vals = stack[:, y0:y1, x0:x1][:, sub_cols]
-        tile_vals = tile_vals[tile_vals > 0]
+        tile_vals = tile_vals[tile_vals != 0]
         if tile_vals.size == 0:
             continue
         fallback = _median_mad(tile_vals.astype(np.float32))
@@ -306,7 +309,7 @@ def segment(stack: np.ndarray, p: Params, log=print) -> Result:
     t0 = time.perf_counter()
     stats: dict = {}
 
-    valid = stack > 0
+    valid = stack != 0  # only exact zeros are padding; negatives are data
     stats["valid_fraction"] = float(valid.mean())
     log(f"valid (non-padding) voxels: {stats['valid_fraction']:.1%}")
 
@@ -357,15 +360,29 @@ def _component_at(labels: np.ndarray, seed, radius: int = 10) -> int:
     return int(np.bincount(near).argmax()) if near.size else 0
 
 
+def cleaned_units(cleaned: np.ndarray) -> int:
+    """uint16 steps per noise unit for cleaned.tif: CLEANED_UNITS, or fewer if that would clip.
+
+    At 1000 the ceiling is 65.5 noise units. A stack with a better signal-to-noise ratio
+    goes above that, and clipping leaves a flat plateau at 65535 over its brightest parts;
+    PyTube then takes that plateau for the background and finds nothing to trace.
+    """
+    peak = float(cleaned.max(initial=0.0))
+    if peak * CLEANED_UNITS < 65535:
+        return CLEANED_UNITS
+    return max(1, int(65534 // peak))
+
+
 def save(result: Result, out_dir: Path, params: Params, source: Path) -> dict[str, Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     paths = {k: out_dir / f"{k}.tif" for k in ("cleaned", "tubeness", "mask")}
-    cleaned16 = np.clip(result.cleaned * CLEANED_UNITS, 0, 65535).astype(np.uint16)
+    units = cleaned_units(result.cleaned)
+    cleaned16 = np.clip(result.cleaned * units, 0, 65535).astype(np.uint16)
     tifffile.imwrite(paths["cleaned"], cleaned16, imagej=True, metadata={"axes": "ZYX"})
     tifffile.imwrite(paths["tubeness"], result.tubeness.astype(np.float32), imagej=True, metadata={"axes": "ZYX"})
     tifffile.imwrite(paths["mask"], result.mask.astype(np.uint8), imagej=True, metadata={"axes": "ZYX"})
     info = {"source": str(source), "params": asdict(params), "stats": result.stats,
-            "cleaned_units_per_noise": CLEANED_UNITS, "axes": "ZYX"}
+            "cleaned_units_per_noise": units, "axes": "ZYX"}
     paths["json"] = out_dir / "segment.json"
     paths["json"].write_text(json.dumps(info, indent=2))
     return paths

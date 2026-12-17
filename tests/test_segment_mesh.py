@@ -146,6 +146,26 @@ def test_save_writes_files(result, tmp_path):
     assert cleaned.dtype == np.uint16 and cleaned.shape == SHAPE
     info = json.loads(paths["json"].read_text())
     assert info["stats"]["mask_voxels"] == int(res.mask.sum())
+    assert info["cleaned_units_per_noise"] == seg.CLEANED_UNITS  # nothing near 65.5 noise units here
+
+
+def test_save_bright_stack_does_not_clip(result, tmp_path):
+    # A high-SNR stack: the brightest voxel is 300 noise units, which at 1000 per unit
+    # would clip at 65535 (a flat plateau that PyTube then took for the background).
+    import dataclasses
+    import json
+
+    import tifffile
+
+    _, _, _, res = result
+    bright = res.cleaned.copy()
+    bright[res.mask] = np.linspace(10, 300, int(res.mask.sum()))
+    paths = seg.save(dataclasses.replace(res, cleaned=bright), tmp_path, seg.Params(), tmp_path / "in.tif")
+    units = json.loads(paths["json"].read_text())["cleaned_units_per_noise"]
+    assert 0 < units < seg.CLEANED_UNITS
+    cleaned = tifffile.imread(paths["cleaned"]).astype(np.float64)
+    assert cleaned.max() < 65535 and cleaned.max() >= 0.99 * 65535  # uses the range, no plateau
+    assert np.allclose(cleaned[res.mask] / units, bright[res.mask], atol=1 / units)
 
 
 def test_mesh_closed_and_scaled(result, tmp_path):
@@ -193,3 +213,22 @@ def test_tube_with_internal_void_gives_one_closed_piece():
     assert m.volume > 0  # normals point out
     every = meshmod.mask_to_mesh(vol, target_faces=None, keep_all=True)
     assert meshmod.describe(every)["pieces"] == 2  # tube + speck; the void is filled, not a piece
+
+
+def test_float_stack_with_negative_background():
+    # A background-subtracted float stack (as from a registration pipeline): the
+    # background sits around 0, so about half of it is negative. Only exact zeros are
+    # padding; negative voxels are data and must stay valid.
+    img, truth, _ = make_volume()
+    pad = img == 0
+    rng = np.random.default_rng(1)
+    flt = (img.astype(np.float64) - np.where(np.indices(SHAPE)[2] < 64, 1000.0, 3000.0)) / 100.0
+    flt[pad] = 0.0
+    flt[~pad & (flt == 0)] = rng.choice([-1e-3, 1e-3])  # no accidental exact zeros in the data
+    assert (flt < 0).mean() > 0.3
+    res = seg.segment(flt, seg.Params(sigmas=(1.0, 2.0), block=48), log=lambda *_: None)
+    assert np.array_equal(res.valid, ~pad)
+    found = (res.mask & truth).sum() / truth.sum()
+    assert found > 0.6, f"only {found:.0%} of the neuron is in the mask"
+    near_truth = ndi.binary_dilation(truth, iterations=3)
+    assert (res.mask & ~near_truth).sum() < 0.05 * res.mask.sum()
