@@ -139,7 +139,7 @@ Files in `outputs/` (not in git):
 
 | File | What it is |
 |---|---|
-| `cleaned.tif` | The image after background flattening, uint16. 0 is background or padding; 1000 = one unit of background noise. Input for the SWC tracer in the next step. |
+| `cleaned.tif` | The image after background flattening, uint16. 0 is background or padding; 1000 = one unit of background noise (fewer if the brightest voxel would clip at 65535; `segment.json` has the value used, `cleaned_units_per_noise`). Input for the SWC tracer in the next step. |
 | `tubeness.tif` | The tube filter's response, float32. |
 | `mask.tif` | The neuron: 1 inside, 0 outside, uint8. |
 | `segment.json` | Every parameter used, the seed point and summary numbers. |
@@ -149,6 +149,7 @@ Files in `outputs/` (not in git):
 ### What `neuroimaging.segment` does
 
 1. **Valid-data mask.** Voxels that are exactly 0 are padding and are ignored everywhere.
+   Negative voxels are data: a background-subtracted float stack has its background around 0.
 2. **Tiles from the padding layout.** Each stitched tile covers its own range of slices,
    so columns with the same first and last valid slice belong to the same tile. On this
    stack that finds 5 regions: 3 tiles plus 2 overlap strips. Ragged edges under 2000
@@ -570,7 +571,25 @@ radii below the resolution limit reported at it):
 - The cell body is not a sphere, and its Z size depends on the unknown Z spacing. Areas
   are given with and without it.
 
-## 8. Next steps
+## 8. Other stacks (2026-12-17)
+
+Two more stacks, run through the same chain with outputs in `outputs/<stem>/` (each folder has a
+README; `outputs/results.html` has the details):
+
+- `cell2_2p_registered.tif`: 60 x 200 x 1000, **float64**, background-subtracted (23% of voxels
+  negative), exact zeros as registration padding. Two code changes were needed: only exact zeros
+  count as padding (it was `> 0`), and `cleaned.tif` lowers its scale when the brightest voxel would
+  clip (this stack reaches ~270 noise units; the clipped plateau at 65535 made PyTube take it for the
+  background and trace nothing). The automatic seed landed on a bright dendrite at the image edge, so
+  `--seed 31 87 746`. The cell body and the dendrites to its right sit on the bottom edge of the valid
+  data, where the tube filter is weak, so the mask (and kimimaro's tree) misses them; PyTube reaches
+  them. Its branches are much narrower than the other stack's, so radii use `--psf-sigma 1.5` (a
+  rough scaling, not a measurement).
+- `cell4_twoPReg-preprocessed.tif`: 41 x 183 x 702, uint32, **unusable**: every value is a 16-bit
+  value x 65537 and 86% sit at the maximum (a float-to-integer conversion clipped everything above
+  1). Needs the float original.
+
+## 9. Next steps
 
 - [ ] Get voxel size and stitching details from the colleague.
 - [ ] Trace a reference in SNT.
