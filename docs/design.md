@@ -147,7 +147,7 @@ neuron (the **mask**).
 ### How to run
 
 ```
-# everything in one go (about 2.5 minutes on the full stack)
+# everything in one go (about 4 minutes on the full stack; section 8, "Runtime")
 uv run python -m neuroimaging.pipeline data/preprocessed_stitched.tif [--z-scale <Z step / XY pixel size>]
 
 # or the two steps separately
@@ -189,15 +189,24 @@ Files in `outputs/` (not in git):
    columns are merged into their nearest region. Registration can tilt a stack, so that
    its padding grows one slice at a time across the image; regions linked by such
    one-slice steps are one tile. (Read as separate tiles, cell2's tilt gave 29 thin
-   diagonal stripes instead of 3 tiles; the stitched stack's 5 are unaffected.)
+   diagonal stripes instead of 3 tiles; the stitched stack's 5 are unaffected.) Two
+   regions join only if their own ranges are at most 2 slices apart (2: a step narrower
+   than 2000 columns can sit between two large ones, as in cell4). A ragged seam between
+   two real tiles can form a ladder of one-slice steps through small regions, but the
+   tiles at its ends are many slices apart, so it does not join them. `segment.json`
+   lists every join (`tile_joins`, with each part's first and last slice) and every
+   refused link (`tile_joins_refused`); `tiles_before_join` is the count before joining.
+   Ranges one slice apart are joined even if they are two real tiles: from the padding
+   alone they look exactly like a tilt step.
 3. **Background flattening.** Inside each tile, each slice is cut into 64-pixel blocks.
    In each block the background is the median and the noise is the median absolute
    deviation (a robust measure of spread), measured again after dropping voxels more
    than 3 noise spreads above the background until none are left to drop. Without that,
-   a block packed with dendrites counted the cell as noise (3 to 9 times too high at the gap in cell2),
-   and dividing by it dimmed real branches until the mask broke there. Both are blended smoothly across the tile,
-   then subtracted and divided out. The result is in "noise units". Blocks never mix
-   two tiles, so the brightness steps at seams disappear instead of being smeared.
+   a block packed with dendrites counted the cell as noise (3 to 9 times too high at the
+   gap in cell2), and dividing by it dimmed real branches until the mask broke there.
+   Both are blended smoothly across the tile, then subtracted and divided out. The
+   result is in "noise units". Blocks never mix two tiles, so the brightness steps at
+   seams disappear instead of being smeared.
    One noise level per whole tile and slice was tried first and was not enough: the
    middle tile is much grainier on its left side, and that grain came through as a web
    of false branches.
@@ -206,9 +215,12 @@ Files in `outputs/` (not in git):
    data beside it, so a branch on the padding edge is not cut by a step to 0. Copying
    the nearest value instead would stretch the branch into a sheet, and the filter (the
    geometric mean of the two strongest curvatures) gives a sheet almost nothing.
-   Padding stays out of the thresholds, the mask and `cleaned.tif`. It is computed in overlapping blocks on 8 threads; the result is the
-   same as one big call. With `--z-scale` other than 1, Z is resampled to cubic voxels
-   first so a tube looks the same in every direction.
+   Padding stays out of the thresholds, the mask and `cleaned.tif`. The fill finds each
+   padding voxel's nearest valid voxel with a distance transform over the whole stack,
+   single-threaded; its time is logged and saved as `fill_padding_seconds`. The filter
+   is computed in overlapping blocks on 8 threads; the result is the same as one big
+   call. With `--z-scale` other than 1, Z is resampled to cubic voxels first so a tube
+   looks the same in every direction.
 5. **Hysteresis threshold** on the tubeness, valid voxels only. A voxel is kept if its
    tubeness is above the *low* threshold and it connects to voxels above the *high*
    threshold. Thresholds are percentiles of the tubeness over valid voxels: low 97,
@@ -246,7 +258,7 @@ Measured on 2026-12-15 (16-core Windows PC, 64 GB), before the segmentation fix 
 (section 8), which changes these numbers and keeps the top-right branches:
 
 - **Runtime:** about 2.5 minutes in all: 11 s flattening, 2 min tubeness, 10 s mask,
-  10 s mesh.
+  10 s mesh. The fix adds about 1.5 minutes (section 8, "Runtime").
 - **Tiles:** 5 regions found (3 tiles and 2 overlap strips).
 - **Cell body seed:** auto-found at (z 57, y 271, x 1094).
 - **Mask:** 1,050,961 voxels, 2.0% of the valid voxels. Before keeping the cell's
@@ -671,6 +683,31 @@ change without it brings them in but loses the dense top-left fan. All three kee
 - Radii rose a little on stretches both trees share (cell2 1.75 to 2.06 px, stitched 3.18 to 3.26 px),
   likely because the old background estimate also included part of the neuron and so cut off the
   flanks of each profile.
+
+#### Runtime (2026-12-17)
+
+The fix makes segmentation slower; nothing else changes. Measured on an 8-thread Windows PC with
+32 GB, the timings vary by up to 1.7 times with the machine's load (low to high over two runs, three
+on stitched):
+
+| | stitched (101 x 525 x 1468) | cell2 (60 x 200 x 1000) | cell4 (41 x 183 x 702) |
+|---|---|---|---|
+| Flattening (was 11 s on stitched) | 47 to 78 s | 8 to 12 s | 7 to 10 s |
+| Padding fill | 44 to 73 s | 6 to 9 s | 2 to 3 s |
+| Whole `segment` step | about 4 minutes, estimated (was about 2.3) | 92 s | 58 s |
+
+- **Flattening** is slower because each 64-pixel block is measured again after dropping bright
+  voxels, up to 15 times where the dendrites are dense (2 or 3 in a typical block).
+- **The padding fill** finds each padding voxel's nearest valid voxel with scipy's distance
+  transform over the whole stack. That runs on one thread and peaks at about 2.3 GB on stitched,
+  freed before the tube filter starts, so the overall peak (the tube filter, about 14 GB) does not
+  rise. `segment` logs the fill's time and `segment.json` has it as `fill_padding_seconds`.
+- A faster fill was tried and dropped: mirroring each column in Z about its own first and last
+  valid slice is near-instant, but it differs from the current fill in 19% of cell2's padding
+  voxels (32% of cell4's), because the nearest valid voxel is often in a neighbouring column. The
+  fill has to stay identical, so the distance transform stays.
+- The stitched total takes its tube filter at about 2 minutes, as before (the filter itself is
+  unchanged): with the machine short of memory the whole stitched step could not be run again.
 
 ## 9. Next steps
 

@@ -188,6 +188,9 @@ def test_pytube_whole_wrapper(outputs):
         # seed depending on the noise, so 4 px was too tight a cut for "at the cell body".
         check_rooted_swc(outputs / f"{name}.swc", max_root_dist=5.0)
         assert report["tracings"][name]["tips"] >= 3
+        # ...and a lost branch cannot hide behind a good root: branches total about 184 px
+        # (PyTube's cable has been 159 to 182 px across noise draws).
+        assert 140 < report["tracings"][name]["cable_length_px"] < 230
     check_rooted_swc(outputs / "neuron.swc")
     # the stray tube is traced by PyTube but dropped as a separate tree
     assert report["tracings"]["pytube"]["trees_before"] >= 2

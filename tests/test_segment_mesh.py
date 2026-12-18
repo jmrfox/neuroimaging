@@ -88,6 +88,12 @@ def test_seed_lands_in_cell_body(result):
     assert np.linalg.norm(np.subtract(res.stats["seed"], BODY)) <= 3
 
 
+def test_stats_record_padding_fill_time_and_tile_joins(result):
+    *_, res = result
+    assert res.stats["fill_padding_seconds"] >= 0
+    assert res.stats["tiles_before_join"] == 2 and res.stats["tile_joins"] == []
+
+
 def test_mask_keeps_connected_tubes(result):
     _, truth, _, res = result
     found = (res.mask & truth).sum() / truth.sum()
@@ -320,6 +326,58 @@ def test_tilted_tiles_stay_separate_from_each_other():
     tiles = seg.infer_tiles(valid, min_area=100)
     assert tiles.max() == 2
     assert len(np.unique(tiles[:, :120])) == 1 and len(np.unique(tiles[:, 120:])) == 1
+
+
+def valid_from_last(last, shape=(40, 60)):
+    """Columns valid from slice 0 to ``last[y, x]`` (a (Y, X) array)."""
+    return np.arange(shape[0])[:, None, None] <= last[None]
+
+
+def test_tilt_with_a_step_too_narrow_to_be_a_tile_is_still_one():
+    # A step narrower than min_area columns is merged into its neighbours, so the
+    # large steps on either side of it are two slices apart: still one tilt.
+    last = np.repeat([34, 33, 32, 31, 30], [40, 40, 10, 40, 40])
+    stats = {}
+    tiles = seg.infer_tiles(valid_from_last(np.tile(last, (60, 1))), min_area=1000, stats=stats)
+    assert tiles.max() == 1
+    assert stats["tiles_before_join"] == 4
+
+
+def ragged_seam(right_last, ladder=False):
+    """Two real tiles side by side: slices 0 to 30 on the left, 0 to ``right_last`` on the right.
+
+    The seam is ragged, at x = 120 to 129 depending on the row. With ``ladder``, in rows 0
+    to 5 columns 120 to 128 step down one slice at a time from 29: a ladder of small regions
+    from one tile's range to the other's.
+    """
+    last = np.full((60, 240), 30)
+    for y in range(60):
+        last[y, 120 + 3 * (y % 4):] = right_last
+    if ladder:
+        for x in range(120, 129):
+            last[:6, x] = 30 - (x - 119)
+    return valid_from_last(last)
+
+
+def test_real_tiles_are_not_joined_through_a_ragged_seam():
+    # Each column of the ladder is within one slice of the next, but the tiles at its
+    # two ends are 10 slices apart: two tiles, not one tilt.
+    stats = {}
+    tiles = seg.infer_tiles(ragged_seam(20, ladder=True), min_area=100, stats=stats)
+    assert tiles.max() == 2
+    assert len(np.unique(tiles[:, :120])) == 1 and len(np.unique(tiles[6:, 130:])) == 1
+    assert stats["tile_joins"] == []
+    assert stats["tile_joins_refused"] == [{"ranges": [[0, 20], [0, 30]], "step": 10}]
+
+
+def test_real_tiles_one_slice_apart_are_joined_and_recorded():
+    # Ranges one slice apart look exactly like a step of a tilt, so they are joined. The
+    # join is recorded (segment.json) so it can be checked.
+    stats = {}
+    tiles = seg.infer_tiles(ragged_seam(29), min_area=100, stats=stats)
+    assert tiles.max() == 1
+    assert stats["tiles_before_join"] == 2
+    assert stats["tile_joins"] == [{"tile": 1, "ranges": [[0, 29], [0, 30]]}]
 
 
 def test_branch_keeps_its_brightness_across_tilted_padding():
