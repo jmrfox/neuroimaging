@@ -648,3 +648,67 @@ change without it brings them in but loses the dense top-left fan. All three kee
 - [x] Hand clean-up tool for the SWC.
 - [x] Fit branch radii against the image (section 7).
 - [ ] Get the point-spread function (blur) and voxel size to pin down thin radii.
+
+## 10. Lower-resolution copies of the SWC (built, 2026-12-17)
+
+The traced trees have a point about every pixel (stitched: 16,836 points over 19,547 px; cell2: 3,296
+over 3,739 px). A cable model needs far fewer compartments. `neuroimaging.simplify` writes coarser copies
+of a tree with the same shape and the same topology.
+
+```
+uv run python -m neuroimaging.simplify outputs/<stem>/neuron_radii.swc --spacing 2 5 10 20 \
+    --out-dir outputs/<stem>/simplified
+#   -> neuron_radii_2px.swc ... _20px.swc and neuron_radii_simplified.json (the numbers below, per copy)
+uv run python -m neuroimaging.simplify in.swc --spacing 5 --out in_5px.swc          # one copy (+ in_5px.json)
+uv run python -m neuroimaging.simplify in.swc --d-lambda 0.1 --um-per-px 0.4        # by length constant (see below)
+```
+
+**How.**
+- Kept exactly, with their radii: the root (cell body), every branch point, every tip, and any point where
+  the SWC type changes (not counting the root's own type). The tree between them is a set of unbranched
+  *sections*.
+- Each section of length L is resampled at ceil(L / spacing) even steps along its length, so no step is
+  longer than the spacing; a section shorter than the spacing keeps only its two ends. New points are
+  interpolated along the original path.
+- A new point's radius is the length-weighted mean of the original radius (taken as linear between points)
+  over the stretch it stands for, half a step either side. That keeps the integral of the radius along the
+  section, which sets the membrane area, and smooths single-point noise in the fitted radii.
+- Output: one tree, ids 1..N, parents before children, same coordinate frame and units as the input. It
+  reads back with `swc_edit.Tree`, navis and `viz3d --swc` (tested).
+- Steps and deviations are 3D distances in the file's units: XY pixels, with Z in slices x the `--z-scale`
+  used when tracing (1 so far, so not physical in Z).
+
+**Reported per copy** (printed and in the `.json`): points, sections, branch points, tips, total length,
+membrane area and volume of the dendrites (truncated cones, as in `neuroimaging.radii`; links inside the
+cell body's sphere and the body itself left out, since resampling never changes them), each with % change
+from the original, and the deviation: the distance from each original point to the new path of its
+section (max and mean).
+
+**Results** (`neuron_radii.swc` of each stack; full tables in `outputs/<stem>/simplified/README.md`):
+
+| Spacing | Points (change) | Length | Area | Max deviation |
+|---|---|---|---|---|
+| 2 px | -41 to -42% | -0.5 to -0.6% | -0.8 to -1.1% | 0.4 to 0.6 px |
+| 5 px | -75 to -76% | -1.2 to -1.4% | -1.2 to -2.4% | 0.9 to 1.2 px |
+| 10 px | -87% | -2.3 to -2.7% | -1.6 to -3.8% | 2.2 to 3.0 px |
+| 20 px | -93% | -3.9 to -4.7% | -1.5 to -5.3% | 5.8 to 6.7 px |
+
+Length is lost where straight steps cut the corners of a wiggly path; part of the original's length is
+itself pixel-step zigzag, so the coarser length is not necessarily less true. Area follows length, since the
+mean radius is kept. Levels: 2 px is below what the image resolves; 5 px is about a branch diameter; 20 px
+is the coarsest that still keeps the same shape at a glance. PyTube's trees already have a point about every
+7 px, so only 10 and 20 px copies are made of those; a finer spacing than the input's adds points (the CLI
+says so).
+
+**Electrotonic spacing (`--d-lambda`).** NEURON's d_lambda rule: each section's step is a fraction of its
+AC length constant at a frequency, lambda_f = 1e5 * sqrt(d / (4 pi f Ra Cm)) um (d in um, f in Hz, Ra in
+ohm cm, Cm in uF/cm2; defaults f = 100, Ra = 100, Cm = 1), with d the section's length-weighted mean
+diameter. It needs physical units, so `--um-per-px` is required and the coordinates must be isotropic (Z
+already scaled to XY pixels with the right `--z-scale` when tracing). Unlike NEURON it uses even steps
+of at most that length, not an odd number of segments per section. No copies were made with it: the voxel
+size is unknown, and with `--z-scale 1` the Z distances are not physical either.
+
+**Limits.** Averaging radii evens out single-point extremes (a one-point bulge spreads over its
+step). Volume, which goes with radius squared, can shift a little differently from area. Deviation
+compares each section with its own copy, so it says nothing about the tree's placement in the image: for
+that, see the original's caveats.

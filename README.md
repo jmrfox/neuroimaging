@@ -39,6 +39,11 @@ uv run python -m neuroimaging.radii outputs/cleaned.tif outputs/neuron_cleaned.s
 # ...and see the widths: balls 2 x radius across, coloured by radius
 uv run --extra viz3d python -m neuroimaging.viz3d data/preprocessed_stitched.tif --swc outputs/neuron_cleaned_radii.swc --swc-radii
 
+# Lower-resolution copies for cable models: same tree (every branch point and tip kept), points every
+# 5, 10 and 20 px along each branch instead of every pixel; writes neuron_cleaned_radii_5px.swc etc. and a
+# .json report (points, length, area, volume, how far the path moves). --d-lambda instead once the voxel size is known
+uv run python -m neuroimaging.simplify outputs/neuron_cleaned_radii.swc --spacing 5 10 20
+
 # Tests
 uv run --extra viz3d --extra trace pytest
 ```
