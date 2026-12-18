@@ -184,7 +184,9 @@ def _pytube_ready() -> bool:
 def test_pytube_whole_wrapper(outputs):
     report = trace.main(["--out", str(outputs), "--n-jobs", "2", "--prune", "5"])
     for name in ("pytube", "kimimaro"):
-        check_rooted_swc(outputs / f"{name}.swc")
+        # Inside the cell body (radius 5). PyTube's root has landed 0.4 to 4.4 px from the
+        # seed depending on the noise, so 4 px was too tight a cut for "at the cell body".
+        check_rooted_swc(outputs / f"{name}.swc", max_root_dist=5.0)
         assert report["tracings"][name]["tips"] >= 3
     check_rooted_swc(outputs / "neuron.swc")
     # the stray tube is traced by PyTube but dropped as a separate tree

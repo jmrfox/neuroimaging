@@ -8,11 +8,13 @@ Steps (each one prints what it chose):
      Negative voxels are data: a background-subtracted float stack has a background
      around 0, so half of it is below 0.
   2. Per-tile background flattening. Tiles are inferred from the padding layout (each
-     tile covers its own range of Z slices), then each tile's slices are shifted to a
+     tile covers its own range of Z slices; a range that drifts one slice at a time is
+     one tilted tile), then each tile's slices are shifted to a
      background of 0 and scaled so their noise has spread 1. The result is in "noise
      units": 5 means five times the background noise above background.
   3. Tubeness (Sato filter) at a few scales: bright for thin tubes such as branches,
-     low for flat background, noise and blobs.
+     low for flat background, noise and blobs. For this step only, padding is filled
+     with the mirror image of the data next to it, so a branch on the edge is not cut.
   4. Hysteresis threshold on the tubeness, valid voxels only: keep weak tube voxels
      only if they connect to strong ones.
   5. Add the cell body, which is a blob and so scores low on tubeness: the bright
@@ -40,6 +42,7 @@ from pathlib import Path
 import numpy as np
 import tifffile
 from scipy import ndimage as ndi
+from scipy import sparse
 from skimage.filters import apply_hysteresis_threshold, sato
 
 from neuroimaging.viz import load_stack
@@ -84,6 +87,10 @@ def infer_tiles(valid: np.ndarray, min_area: int = 2000) -> np.ndarray:
     union, which forms its own small region: that is fine, overlaps were blended and
     have their own brightness. Regions smaller than ``min_area`` columns (ragged
     tile edges) are merged into the nearest large region.
+
+    Registration can tilt a stack, so that its padding grows one slice at a time across
+    the image. Those steps are one tile, not many: regions linked by columns whose range
+    changes by at most one slice are joined (see ``_join_tilted``).
     """
     covered = valid.any(axis=0)
     nz = valid.shape[0]
@@ -100,13 +107,42 @@ def infer_tiles(valid: np.ndarray, min_area: int = 2000) -> np.ndarray:
             if size >= min_area:
                 n += 1
                 tiles[labels == i] = n
-    small = covered & (tiles == 0)
+    core = tiles > 0
+    small = covered & ~core
     if small.any() and n > 0:
         _, (iy, ix) = ndi.distance_transform_edt(tiles == 0, return_indices=True)
         tiles[small] = tiles[iy[small], ix[small]]
     elif small.any():  # no region is large enough: treat all coverage as one tile
         tiles[small] = 1
-    return tiles
+    return _join_tilted(tiles, core, covered, first, last)
+
+
+def _join_tilted(tiles, core, covered, first, last) -> np.ndarray:
+    """Give tiles that are steps of the same tilted padding edge one label.
+
+    Columns are linked to a neighbour whose first and last valid slices are each within
+    one slice of their own. Tiles whose ``core`` columns (the ones that defined the tile,
+    before small regions were merged in) are linked this way are one tile. Real stitched
+    tiles start or end many slices apart, so they stay separate.
+    """
+    index = np.arange(covered.size).reshape(covered.shape)
+    links = []
+    for a, b in ((np.s_[:-1], np.s_[1:]), (np.s_[:, :-1], np.s_[:, 1:])):
+        near = (covered[a] & covered[b] & (np.abs(first[a] - first[b]) <= 1)
+                & (np.abs(last[a] - last[b]) <= 1))
+        links.append((index[a][near], index[b][near]))
+    i, j = (np.concatenate(side) for side in zip(*links))
+    graph = sparse.coo_matrix((np.ones(len(i), bool), (i, j)), shape=(covered.size,) * 2)
+    _, group = sparse.csgraph.connected_components(graph, directed=False)
+    group = group.reshape(covered.shape)
+
+    joined = np.zeros_like(tiles)
+    label_of: dict[int, int] = {}
+    for t in range(1, int(tiles.max()) + 1):
+        where = core & (tiles == t)
+        g = int(group[where][0]) if where.any() else -t  # -t: no core, keep it on its own
+        joined[tiles == t] = label_of.setdefault(g, len(label_of) + 1)
+    return joined
 
 
 def flatten_background(stack: np.ndarray, valid: np.ndarray, tiles: np.ndarray, block: int = 64,
@@ -115,14 +151,14 @@ def flatten_background(stack: np.ndarray, valid: np.ndarray, tiles: np.ndarray, 
 
     Within each tile and slice, the background and the noise are measured in square
     blocks of ``block`` pixels as the median and the median absolute deviation (MAD)
-    of the valid voxels. The neuron fills only a few percent of voxels, so the median
-    is the background, not the cell. The block values are then blended smoothly
+    of the valid voxels, without the neuron's bright ones (``_background_and_noise``), so
+    the result is the background, not the cell. The block values are then blended smoothly
     (bilinear) across the tile. Blocks never mix two tiles, so a tile edge stays a
     clean step that the flattening removes, rather than a ramp it smears.
 
     Local blocks matter: one tile in this stack is much grainier on one side than the
     other, and a single noise level per tile let that grain through as "structure".
-    Padding is set to 0, the new background level, so it creates no edge either.
+    Padding is set to 0, the new background level (``fill_padding`` fills it for the filter).
 
     With ``return_noise`` also returns the noise level used at each voxel (1 in
     padding), so ``cleaned * noise`` is the image with only the background removed.
@@ -138,7 +174,7 @@ def flatten_background(stack: np.ndarray, valid: np.ndarray, tiles: np.ndarray, 
         tile_vals = tile_vals[tile_vals != 0]
         if tile_vals.size == 0:
             continue
-        fallback = _median_mad(tile_vals.astype(np.float32))
+        fallback = _background_and_noise(tile_vals.astype(np.float32))
         for z in range(stack.shape[0]):
             img = stack[z, y0:y1, x0:x1].astype(np.float32)
             ok = sub_cols & valid[z, y0:y1, x0:x1]
@@ -152,7 +188,7 @@ def flatten_background(stack: np.ndarray, valid: np.ndarray, tiles: np.ndarray, 
 
 
 def _block_stats(img: np.ndarray, ok: np.ndarray, block: int, fallback) -> tuple[np.ndarray, np.ndarray]:
-    """Per-block median and MAD of ``img[ok]``, blended to full size.
+    """Per-block background and noise of ``img[ok]``, blended to full size.
 
     Blocks with too few valid voxels borrow from their nearest neighbour that has
     enough; if none has, the whole tile's values are used.
@@ -168,7 +204,7 @@ def _block_stats(img: np.ndarray, ok: np.ndarray, block: int, fallback) -> tuple
         for j in range(bx):
             vals = img[yb[i]:yb[i + 1], xb[j]:xb[j + 1]][ok[yb[i]:yb[i + 1], xb[j]:xb[j + 1]]]
             if vals.size >= min_count:
-                med[i, j], mad[i, j] = _median_mad(vals)
+                med[i, j], mad[i, j] = _background_and_noise(vals)
     missing = np.isnan(med)
     if missing.all():
         return (np.full(img.shape, fallback[0], np.float32), np.full(img.shape, fallback[1], np.float32))
@@ -187,6 +223,26 @@ def _upsample(grid: np.ndarray, shape) -> np.ndarray:
     return ndi.map_coordinates(grid, [yy, xx], order=1, mode="nearest").astype(np.float32)
 
 
+def _background_and_noise(values: np.ndarray) -> tuple[float, float]:
+    """Background level and noise spread of ``values``, leaving out the neuron's bright voxels.
+
+    The median and MAD alone hold up only while the neuron is a small part of the block.
+    Where dendrites are packed, or a block is small, they count the cell as noise: the
+    noise came out 3 to 9 times too high in one such spot, and dividing by it dimmed real branches
+    until the tube filter lost them. So values more than 3 noise spreads above the
+    background are dropped and both are measured again, until nothing more is dropped.
+    Plain noise is hardly touched: about 0.1% of it lies that high.
+    """
+    med, mad = _median_mad(values)
+    for _ in range(20):
+        kept = values[values <= med + 3 * mad]
+        if kept.size == values.size:
+            break
+        values = kept
+        med, mad = _median_mad(values)
+    return med, mad
+
+
 def _median_mad(values: np.ndarray) -> tuple[float, float]:
     med = float(np.median(values))
     mad = 1.4826 * float(np.median(np.abs(values - med)))  # 1.4826: MAD -> std for Gaussian noise
@@ -194,6 +250,32 @@ def _median_mad(values: np.ndarray) -> tuple[float, float]:
 
 
 # --- step 3: tubeness ---------------------------------------------------------------
+
+
+def fill_padding(image: np.ndarray, valid: np.ndarray, z_scale: float = 1.0) -> np.ndarray:
+    """Fill padding with the mirror image of the data beside it; valid voxels are unchanged.
+
+    The tube filter reads curvature in every direction. With padding at 0, a branch on
+    the edge of the data is cut off by a step and its response drops. Each padding voxel
+    takes the value as far inside the edge (its nearest valid voxel) as it is outside, so
+    half a branch becomes a whole one; ``tubeness`` treats the stack's outer faces the
+    same way (``mode="reflect"``). Copying the nearest value instead would stretch the
+    branch into a sheet, which has no curvature across the edge and so no tube response.
+    Where the mirror position is not valid data, the nearest valid value is used.
+    """
+    if valid.all() or not valid.any():
+        return image
+    nearest = ndi.distance_transform_edt(~valid, sampling=(z_scale, 1, 1), return_distances=False,
+                                         return_indices=True)
+    pad = np.nonzero(~valid)
+    edge = tuple(axis[pad] for axis in nearest)
+    del nearest
+    mirror = tuple(2 * e - p for e, p in zip(edge, pad))
+    usable = np.logical_and.reduce([(m >= 0) & (m < n) for m, n in zip(mirror, image.shape)])
+    mirror = tuple(np.where(usable, m, e) for m, e in zip(mirror, edge))  # outside the stack
+    out = image.copy()
+    out[pad] = np.where(valid[mirror], image[mirror], image[edge])
+    return out
 
 
 def tubeness(image: np.ndarray, sigmas, z_scale: float = 1.0, block: int = 256) -> np.ndarray:
@@ -322,7 +404,8 @@ def segment(stack: np.ndarray, p: Params, log=print) -> Result:
         f"(units: background noise) [{time.perf_counter() - t0:.0f} s]")
 
     log(f"tubeness filter, sigmas {p.sigmas} px ...")
-    tube = tubeness(cleaned, p.sigmas, p.z_scale, p.block)
+    # Only the filter sees the fill: thresholds, mask and cleaned.tif still exclude padding.
+    tube = tubeness(fill_padding(cleaned, valid, p.z_scale), p.sigmas, p.z_scale, p.block)
     tube[~valid] = 0
     log(f"tubeness done [{time.perf_counter() - t0:.0f} s]")
 

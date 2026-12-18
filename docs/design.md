@@ -153,17 +153,27 @@ Files in `outputs/` (not in git):
 2. **Tiles from the padding layout.** Each stitched tile covers its own range of slices,
    so columns with the same first and last valid slice belong to the same tile. On this
    stack that finds 5 regions: 3 tiles plus 2 overlap strips. Ragged edges under 2000
-   columns are merged into their nearest region.
+   columns are merged into their nearest region. Registration can tilt a stack, so that
+   its padding grows one slice at a time across the image; regions linked by such
+   one-slice steps are one tile. (Read as separate tiles, cell2's tilt gave 29 thin
+   diagonal stripes instead of 3 tiles; the stitched stack's 5 are unaffected.)
 3. **Background flattening.** Inside each tile, each slice is cut into 64-pixel blocks.
    In each block the background is the median and the noise is the median absolute
-   deviation (a robust measure of spread). Both are blended smoothly across the tile,
+   deviation (a robust measure of spread), measured again after dropping voxels more
+   than 3 noise spreads above the background until none are left to drop. Without that,
+   a block packed with dendrites counted the cell as noise (3 to 9 times too high at the gap in cell2),
+   and dividing by it dimmed real branches until the mask broke there. Both are blended smoothly across the tile,
    then subtracted and divided out. The result is in "noise units". Blocks never mix
    two tiles, so the brightness steps at seams disappear instead of being smeared.
    One noise level per whole tile and slice was tried first and was not enough: the
    middle tile is much grainier on its left side, and that grain came through as a web
    of false branches.
 4. **Tubeness** (scikit-image's Sato filter) at scales 1, 2 and 3 pixels (about the
-   branch radius). It is computed in overlapping blocks on 8 threads; the result is the
+   branch radius). For the filter only, padding is filled with the mirror image of the
+   data beside it, so a branch on the padding edge is not cut by a step to 0. Copying
+   the nearest value instead would stretch the branch into a sheet, and the filter (the
+   geometric mean of the two strongest curvatures) gives a sheet almost nothing.
+   Padding stays out of the thresholds, the mask and `cleaned.tif`. It is computed in overlapping blocks on 8 threads; the result is the
    same as one big call. With `--z-scale` other than 1, Z is resampled to cubic voxels
    first so a tube looks the same in every direction.
 5. **Hysteresis threshold** on the tubeness, valid voxels only. A voxel is kept if its
@@ -199,7 +209,8 @@ Parameters: `--sigmas`, `--low-pct`, `--high-pct`, `--seed`, `--soma-frac`,
 
 ### Results on the real stack (default settings, `--z-scale 1`)
 
-Measured on 2026-12-15 (16-core Windows PC, 64 GB):
+Measured on 2026-12-15 (16-core Windows PC, 64 GB), before the segmentation fix of 2026-12-17
+(section 8), which changes these numbers and keeps the top-right branches:
 
 - **Runtime:** about 2.5 minutes in all: 11 s flattening, 2 min tubeness, 10 s mask,
   10 s mesh.
@@ -295,6 +306,8 @@ removed by pruning are counted per remaining unbranched stretch of the tree and 
 in `trace.json` (`segments`: SWC node ids at each end, length, count).
 
 ### Results on the real stack (`--z-scale 1`, defaults, 2026-12-16)
+
+Before the segmentation fix of 2026-12-17; section 8 has the numbers after it.
 
 | | PyTube on cleaned.tif | kimimaro on mask.tif |
 |---|---|---|
@@ -581,13 +594,50 @@ README; `outputs/results.html` has the details):
   count as padding (it was `> 0`), and `cleaned.tif` lowers its scale when the brightest voxel would
   clip (this stack reaches ~270 noise units; the clipped plateau at 65535 made PyTube take it for the
   background and trace nothing). The automatic seed landed on a bright dendrite at the image edge, so
-  `--seed 31 87 746`. The cell body and the dendrites to its right sit on the bottom edge of the valid
-  data, where the tube filter is weak, so the mask (and kimimaro's tree) misses them; PyTube reaches
-  them. Its branches are much narrower than the other stack's, so radii use `--psf-sigma 1.5` (a
-  rough scaling, not a measurement).
+  `--seed 31 87 746`. Its branches are much narrower than the other stack's, so radii use
+  `--psf-sigma 1.5` (a rough scaling, not a measurement). On the first run the mask (and kimimaro's
+  tree) stopped just right of the cell body; the fix below brought those dendrites in.
 - `cell4_twoPReg-preprocessed.tif`: 41 x 183 x 702, uint32, **unusable**: every value is a 16-bit
   value x 65537 and 86% sit at the maximum (a float-to-integer conversion clipped everything above
   1). Needs the float original.
+
+### Segmentation fix (2026-12-17, decision D-4)
+
+The guess was that cell2's cell body and right-hand dendrites, which sit near the bottom edge of the
+valid data, lost their tube response against the step to 0 at the padding. D-4: fill the padding
+before the tube filter. Checked on cell2, that cost little (filling raised the response by 3% next to
+the padding, and the mask still stopped at x ≈ 781). The cause was the background flattening:
+
+- The noise in each 64-pixel block was the spread of all its voxels, neuron included. Next to cell2's
+  cell body the dendrites are dense, and the noise came out at about 2.6 instead of 0.4; divided by it,
+  the dendrite at x ≈ 780 to 800 (genuinely dimmer there) fell below the threshold. Now bright outliers
+  (over 3 noise spreads above the background) are dropped and both measured again (step 3 above).
+- Registration tilted cell2, so its padding grows one slice at a time across the image. The tile
+  finder made 29 thin diagonal tiles of that, with small blocks a dendrite easily fills. One-slice steps
+  are now one tile (step 2): cell2 has 3, the stitched stack keeps its 5.
+- The padding fill went in as decided, for the tube filter only (step 4).
+
+Each was tested alone on cell2: without the noise change the right-hand dendrites stay out; the tile
+change without it brings them in but loses the dense top-left fan. All three keep both.
+`outputs/cell2_2p_registered/why_the_gap.png` shows the profiles.
+
+| | stitched before | stitched after | cell2 before | cell2 after |
+|---|---|---|---|---|
+| Mask voxels | 1,050,961 | 1,231,964 | 120,146 | 157,788 |
+| Pieces before keeping the cell's (its share) | 110 (76%) | 47 (89%) | 16 (71%) | 4 (93%) |
+| Main tree length | 19,094 px | 19,547 px | 3,161 px | 3,739 px |
+| Branch points / tips | 148 / 150 | 153 / 155 | 33 / 35 | 41 / 43 |
+| Median radius / share at the floor | 3.15 px / 20% | 3.35 px / 16% | 1.65 px / 41% | 2.04 px / 28% |
+
+- **cell2:** the dendrites right of the cell body are now in the main tree (about 520 px of tree right
+  of x = 780, none before), plus the branch running down from x ≈ 700; the false branches over the
+  out-of-focus blob at x ≈ 200 to 300 are gone.
+- **Stitched:** gains the top-right branches (section 4, "Branches not kept") and most of the bright
+  segment left of the x ≈ 967 seam; loses a false line along the bottom padding edge and some faint thin
+  branches in the lower middle (may be real). Better overall; the bottom-left neighbour cluster is still in.
+- Radii rose a little on stretches both trees share (cell2 1.75 to 2.06 px, stitched 3.18 to 3.26 px),
+  likely because the old background estimate also included part of the neuron and so cut off the
+  flanks of each profile.
 
 ## 9. Next steps
 
