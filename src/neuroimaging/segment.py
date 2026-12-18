@@ -79,7 +79,7 @@ class Result:
 # --- step 2: tiles and background -------------------------------------------------
 
 
-def infer_tiles(valid: np.ndarray, min_area: int = 2000) -> np.ndarray:
+def infer_tiles(valid: np.ndarray, min_area: int = 2000, stats: dict | None = None) -> np.ndarray:
     """Label each (Y, X) column by the stitched tile it came from.
 
     Every tile was acquired over its own range of Z slices, so columns from one tile
@@ -90,7 +90,8 @@ def infer_tiles(valid: np.ndarray, min_area: int = 2000) -> np.ndarray:
 
     Registration can tilt a stack, so that its padding grows one slice at a time across
     the image. Those steps are one tile, not many: regions linked by columns whose range
-    changes by at most one slice are joined (see ``_join_tilted``).
+    changes by at most one slice are joined (see ``_join_tilted``). ``stats`` (if given)
+    collects which regions were joined and which links were refused.
     """
     covered = valid.any(axis=0)
     nz = valid.shape[0]
@@ -114,17 +115,27 @@ def infer_tiles(valid: np.ndarray, min_area: int = 2000) -> np.ndarray:
         tiles[small] = tiles[iy[small], ix[small]]
     elif small.any():  # no region is large enough: treat all coverage as one tile
         tiles[small] = 1
-    return _join_tilted(tiles, core, covered, first, last)
+    return _join_tilted(tiles, core, covered, first, last, stats=stats)
 
 
-def _join_tilted(tiles, core, covered, first, last) -> np.ndarray:
+MAX_TILT_STEP = 2  # slices between the ranges of two regions joined as steps of one tilt
+
+
+def _join_tilted(tiles, core, covered, first, last, max_step: int = MAX_TILT_STEP,
+                 stats: dict | None = None) -> np.ndarray:
     """Give tiles that are steps of the same tilted padding edge one label.
 
     Columns are linked to a neighbour whose first and last valid slices are each within
-    one slice of their own. Tiles whose ``core`` columns (the ones that defined the tile,
-    before small regions were merged in) are linked this way are one tile. Real stitched
-    tiles start or end many slices apart, so they stay separate.
+    one slice of their own. Two tiles are joined if their ``core`` columns (the ones that
+    defined the tile, before small regions were merged in) are linked, directly or through
+    small-region columns only, and their ranges differ by at most ``max_step`` slices.
+    A tilt is a staircase of large regions one slice apart (two where a step was too narrow
+    to be a region of its own), so a whole tilt is still joined, step by step. A ragged seam
+    between two real tiles can also form a ladder of one-slice steps, but only through small
+    regions, and its ends (the two tiles) are many slices apart: that link is refused.
+    Real stitched tiles start or end many slices apart, so they stay separate.
     """
+    stats = {} if stats is None else stats
     index = np.arange(covered.size).reshape(covered.shape)
     links = []
     for a, b in ((np.s_[:-1], np.s_[1:]), (np.s_[:, :-1], np.s_[:, 1:])):
@@ -132,16 +143,65 @@ def _join_tilted(tiles, core, covered, first, last) -> np.ndarray:
                 & (np.abs(last[a] - last[b]) <= 1))
         links.append((index[a][near], index[b][near]))
     i, j = (np.concatenate(side) for side in zip(*links))
-    graph = sparse.coo_matrix((np.ones(len(i), bool), (i, j)), shape=(covered.size,) * 2)
-    _, group = sparse.csgraph.connected_components(graph, directed=False)
-    group = group.reshape(covered.shape)
+
+    # Small-region columns joined to each other: each such piece links the cores it touches.
+    small = (covered & ~core).ravel()
+    both = small[i] & small[j]
+    graph = sparse.coo_matrix((np.ones(both.sum(), bool), (i[both], j[both])), shape=(covered.size,) * 2)
+    _, piece = sparse.csgraph.connected_components(graph, directed=False)
+    flat_tiles, flat_core = tiles.ravel(), core.ravel()
+    touching = set()  # (tile, tile) for core-core links, (tile, -1 - piece) for core-small
+    for u, v in ((i, j), (j, i)):
+        at_core = flat_core[u]
+        to_core = at_core & flat_core[v] & (flat_tiles[u] < flat_tiles[v])
+        touching.update(zip(flat_tiles[u][to_core].tolist(), flat_tiles[v][to_core].tolist()))
+        to_small = at_core & small[v]
+        touching.update(zip(flat_tiles[u][to_small].tolist(), (-1 - piece[v][to_small]).tolist()))
+    by_piece: dict[int, set] = {}
+    pairs = set()
+    for t, other in touching:
+        if other > 0:
+            pairs.add((t, other))
+        else:
+            by_piece.setdefault(other, set()).add(t)
+    for ts in by_piece.values():
+        ts = sorted(ts)
+        pairs.update((a, b) for k, a in enumerate(ts) for b in ts[k + 1:])
+
+    n = int(tiles.max())
+    span = {}  # tile -> [first, last] of its core
+    for t in range(1, n + 1):
+        where = core & (tiles == t)
+        if where.any():
+            span[t] = [int(first[where][0]), int(last[where][0])]
+    parent = list(range(n + 1))
+
+    def root(t):
+        while parent[t] != t:
+            parent[t] = parent[parent[t]]
+            t = parent[t]
+        return t
+
+    refused = []
+    for a, b in sorted(pairs):
+        step = max(abs(span[a][0] - span[b][0]), abs(span[a][1] - span[b][1]))
+        if step <= max_step:
+            parent[max(root(a), root(b))] = min(root(a), root(b))
+        else:
+            refused.append({"ranges": [span[a], span[b]], "step": step})
 
     joined = np.zeros_like(tiles)
     label_of: dict[int, int] = {}
-    for t in range(1, int(tiles.max()) + 1):
-        where = core & (tiles == t)
-        g = int(group[where][0]) if where.any() else -t  # -t: no core, keep it on its own
-        joined[tiles == t] = label_of.setdefault(g, len(label_of) + 1)
+    parts: dict[int, list] = {}
+    for t in range(1, n + 1):
+        g = root(t) if t in span else -t  # -t: no core, keep it on its own
+        label = label_of.setdefault(g, len(label_of) + 1)
+        joined[tiles == t] = label
+        if t in span:
+            parts.setdefault(label, []).append(span[t])
+    stats["tiles_before_join"] = n
+    stats["tile_joins"] = [{"tile": k, "ranges": v} for k, v in parts.items() if len(v) > 1]
+    stats["tile_joins_refused"] = refused
     return joined
 
 
@@ -231,7 +291,10 @@ def _background_and_noise(values: np.ndarray) -> tuple[float, float]:
     noise came out 3 to 9 times too high in one such spot, and dividing by it dimmed real branches
     until the tube filter lost them. So values more than 3 noise spreads above the
     background are dropped and both are measured again, until nothing more is dropped.
-    Plain noise is hardly touched: about 0.1% of it lies that high.
+    Plain Gaussian noise is hardly touched: about 0.1% of it lies that high. Right-skewed
+    noise (a long tail of bright values) loses part of its tail too and comes out about 5%
+    low (gamma or lognormal noise). Thresholds are percentiles of the tube response, so a
+    bias that all blocks share cancels; only blocks whose noise is skewed differently shift.
     """
     med, mad = _median_mad(values)
     for _ in range(20):
@@ -258,10 +321,11 @@ def fill_padding(image: np.ndarray, valid: np.ndarray, z_scale: float = 1.0) -> 
     The tube filter reads curvature in every direction. With padding at 0, a branch on
     the edge of the data is cut off by a step and its response drops. Each padding voxel
     takes the value as far inside the edge (its nearest valid voxel) as it is outside, so
-    half a branch becomes a whole one; ``tubeness`` treats the stack's outer faces the
-    same way (``mode="reflect"``). Copying the nearest value instead would stretch the
-    branch into a sheet, which has no curvature across the edge and so no tube response.
-    Where the mirror position is not valid data, the nearest valid value is used.
+    half a branch becomes a whole one. The mirror plane is the last valid voxel, which is
+    not repeated (like scipy's ``mode="mirror"``, not ``"reflect"``), so a branch centred
+    on the last valid slice stays centred there. Copying the nearest value instead would
+    stretch the branch into a sheet, which has no curvature across the edge and so no tube
+    response. Where the mirror position is not valid data, the nearest valid value is used.
     """
     if valid.all() or not valid.any():
         return image
@@ -395,17 +459,27 @@ def segment(stack: np.ndarray, p: Params, log=print) -> Result:
     stats["valid_fraction"] = float(valid.mean())
     log(f"valid (non-padding) voxels: {stats['valid_fraction']:.1%}")
 
-    tiles = infer_tiles(valid, p.min_tile_area)
+    tiles = infer_tiles(valid, p.min_tile_area, stats)
     stats["tiles"] = int(tiles.max())
     log(f"tiles inferred from padding layout: {stats['tiles']}")
+    for join in stats["tile_joins"]:
+        log(f"  tile {join['tile']} joins {len(join['ranges'])} steps of a tilt, slices (first, last): "
+            + ", ".join(f"{a}-{b}" for a, b in join["ranges"]))
+    for refused in stats["tile_joins_refused"]:
+        log("  kept apart (ranges {} and {}, {} slices apart)".format(*refused["ranges"], refused["step"]))
 
     cleaned, noise = flatten_background(stack, valid, tiles, p.bg_block, return_noise=True)
     log(f"background flattened per tile, slice and {p.bg_block}-px block "
         f"(units: background noise) [{time.perf_counter() - t0:.0f} s]")
 
-    log(f"tubeness filter, sigmas {p.sigmas} px ...")
     # Only the filter sees the fill: thresholds, mask and cleaned.tif still exclude padding.
-    tube = tubeness(fill_padding(cleaned, valid, p.z_scale), p.sigmas, p.z_scale, p.block)
+    t_fill = time.perf_counter()
+    filled = fill_padding(cleaned, valid, p.z_scale)
+    stats["fill_padding_seconds"] = round(time.perf_counter() - t_fill, 1)
+    log(f"padding filled for the filter in {stats['fill_padding_seconds']} s (single-threaded)")
+    log(f"tubeness filter, sigmas {p.sigmas} px ...")
+    tube = tubeness(filled, p.sigmas, p.z_scale, p.block)
+    del filled
     tube[~valid] = 0
     log(f"tubeness done [{time.perf_counter() - t0:.0f} s]")
 

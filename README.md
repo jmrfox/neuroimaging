@@ -10,7 +10,7 @@ uv run python -m neuroimaging.viz data/preprocessed_stitched.tif
 # Interactive 3D viewer (napari desktop window)
 uv run --extra viz3d python -m neuroimaging.viz3d data/preprocessed_stitched.tif
 
-# Neuron mask and 3D surface mesh, written to outputs/ (2-3 minutes)
+# Neuron mask and 3D surface mesh, written to outputs/ (about 4 minutes)
 uv run python -m neuroimaging.pipeline data/preprocessed_stitched.tif
 
 # Check them over the image in the 3D viewer
