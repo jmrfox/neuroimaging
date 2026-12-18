@@ -630,11 +630,11 @@ change without it brings them in but loses the dense top-left fan. All three kee
 | Median radius / share at the floor | 3.15 px / 20% | 3.35 px / 16% | 1.65 px / 41% | 2.04 px / 28% |
 
 - **cell2:** the dendrites right of the cell body are now in the main tree (about 520 px of tree right
-  of x = 780, none before), plus the branch running down from x ≈ 700; the false loop over the
-  out-of-focus blob at x ≈ 200 to 300 is gone.
+  of x = 780, none before), plus the branch running down from x ≈ 700; the false branches over the
+  out-of-focus blob at x ≈ 200 to 300 are gone.
 - **Stitched:** gains the top-right branches (section 4, "Branches not kept") and most of the bright
-  segment left of the x ≈ 967 seam; loses a false line along the bottom padding edge and some short
-  pieces in the middle. Better overall; the bottom-left neighbour cluster is still in.
+  segment left of the x ≈ 967 seam; loses a false line along the bottom padding edge and some faint thin
+  branches in the lower middle (may be real). Better overall; the bottom-left neighbour cluster is still in.
 - Radii rose a little on stretches both trees share (cell2 1.75 to 2.06 px, stitched 3.18 to 3.26 px),
   likely because the old background estimate also included part of the neuron and so cut off the
   flanks of each profile.
