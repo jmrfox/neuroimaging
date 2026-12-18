@@ -65,6 +65,39 @@ uv run --extra viz3d python -m neuroimaging.viz3d data/preprocessed_stitched.tif
   thin from the side (101 slices against 1468 × 525 pixels) until the real ratio is known.
 - `--downsample N` keeps every Nth pixel in X and Y for a lighter, faster view.
 
+#### SWC trees as cables (2026-12-17)
+
+`--swc <file>` draws a traced tree over the image, in one of three styles (`--swc-style`):
+
+| Style | What it draws | Default when |
+|---|---|---|
+| `cable` | A tube (truncated cone) along every parent-child link, as wide as the SWC radii, shaded and coloured by radius (viridis, colour bar top right, fixed 0 to 8 px so colours mean the same in every file); the soma (type 1) as a ball of its radius. The centre line comes along as a hidden lines layer. | one SWC whose radii vary |
+| `lines` | One line per link, one colour per file (yellow, magenta, orange, white) | several SWCs (they are there to be compared, and colour by radius cannot tell trees apart), or equal radii |
+| `balls` | The lines plus a semi-transparent ball 2 x radius across at every point | never; `--swc-radii` still means this |
+
+The cable view replaced balls as the way to look at fitted radii: the balls overlapped
+into blobs and showed points, not a cable model. The terminal prints each file's radius
+range and the colour range. Both coordinate systems already agree: the SWC holds x, y, z
+in full-resolution XY pixels with z multiplied by the tracing z-scale, the image layer is
+scaled by `(z-scale, downsample, downsample)`, so tubes sit on the dendrites at any
+`--downsample`, and at any `--z-scale` that matches the one used for tracing (as for the lines).
+
+The mesh is built by `neuroimaging.cable.cable_mesh` (numpy only, tested without napari):
+
+- a ring of `--tube-sides` vertices (default 10) at every point, perpendicular to the path
+  and as wide as the point's radius; along an unbranched run, links share these rings, so
+  the tube is one closed sleeve;
+- ring frames are carried from parent to child by parallel transport, so the tube does
+  not twist; ring directions are averaged with their neighbours' 4 times along each run,
+  because 1 px steps that wobble by half a pixel tilt a 15 px wide ring enough to cut
+  through the next one (ridges on the thick trunk by the soma);
+- a link leaving a branch point starts with its own ring of the branch point's radius;
+  a link leaving the soma starts with its own radius, inside the soma ball; balls of the
+  point's radius close branch points, tips and an open root, so there are no gaps.
+
+The stitched cell's fitted tree (16,836 points) becomes 188k vertices and 368k triangles
+in under a second.
+
 ## 3. Automatic morphology tracing: options
 
 Goal: turn the image into a branching skeleton (3D points with parent–child links),

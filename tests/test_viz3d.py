@@ -150,3 +150,88 @@ def test_swc_radii_draws_one_ball_per_point_sized_by_radius(tmp_path):
     assert len(layer.data) == 3
     assert np.allclose(layer.data[0], [2, 6, 5]), "(z, y, x)"
     assert np.allclose(np.asarray(layer.size).ravel()[:3], [8.0, 3.0, 5.0]), "diameter = 2 x radius"
+
+
+def _write_radii_swc(path):
+    # soma at (x 5, y 6, z 2), radius 4; a dendrite of 2 points along x with varying radii
+    path.write_text("1 1 5 6 2 4.0 -1\n2 3 6 6 2 1.5 1\n3 3 9 6 2 2.5 2\n")
+    return path
+
+
+def test_swc_cable_is_a_surface_on_the_swc_positions(tmp_path):
+    from neuroimaging.viz3d import RADIUS_RANGE, add_swc_cable
+
+    layer = add_swc_cable(ViewerModel(), _write_radii_swc(tmp_path / "r.swc"), sides=8)
+    verts, faces, values = layer.data
+    assert tuple(layer.scale) == (1, 1, 1), "positions as in the file, like the lines layer"
+    # (z, y, x): the tree runs along x at z 2, y 6; the soma ball reaches 4 px round it
+    assert verts[:, 2].min() == pytest.approx(1.0) and verts[:, 2].max() == pytest.approx(9 + 2.5)
+    assert verts[:, 0].min() == pytest.approx(2 - 4.0) and verts[:, 0].max() == pytest.approx(2 + 4.0)
+    assert set(np.round(np.unique(values), 6)) == {1.5, 2.5, 4.0}
+    assert tuple(layer.contrast_limits) == RADIUS_RANGE
+    assert layer.colorbar.visible
+
+
+def test_swc_style_default_is_cable_for_one_tree_with_radii_else_lines(tmp_path):
+    from napari.layers import Surface, Vectors
+
+    from neuroimaging.viz3d import add_swc_layers
+
+    radii, flat = _write_radii_swc(tmp_path / "r.swc"), _write_swc(tmp_path / "t.swc")
+    layers = add_swc_layers(ViewerModel(), [radii])
+    assert [type(layer) for layer in layers] == [Surface, Vectors]
+    assert not layers[1].visible, "the cable's centre line is there but hidden"
+    layers = add_swc_layers(ViewerModel(), [flat])
+    assert [type(layer) for layer in layers] == [Vectors] and layers[0].visible, "equal radii: lines"
+    # several trees are for comparing: one colour each, as lines
+    layers = add_swc_layers(ViewerModel(), [radii, radii])
+    assert [type(layer) for layer in layers] == [Vectors, Vectors]
+    assert layers[0].edge_color[0].tolist() != layers[1].edge_color[0].tolist()
+
+
+def test_swc_styles_can_be_chosen(tmp_path):
+    from napari.layers import Points, Surface, Vectors
+
+    from neuroimaging.viz3d import add_swc_layers
+
+    path = _write_radii_swc(tmp_path / "r.swc")
+    assert [type(x) for x in add_swc_layers(ViewerModel(), [path], style="lines")] == [Vectors]
+    assert [type(x) for x in add_swc_layers(ViewerModel(), [path], style="balls")] == [Points, Vectors]
+    cables = add_swc_layers(ViewerModel(), [path, path], style="cable")
+    assert [type(x) for x in cables] == [Surface, Vectors, Surface, Vectors]
+    assert cables[0].colorbar.visible and not cables[2].colorbar.visible, "one colour bar"
+    with pytest.raises(ValueError):
+        add_swc_layers(ViewerModel(), [path], style="spheres")
+
+
+def test_cable_lines_up_with_image_at_any_z_scale_and_downsample(tmp_path):
+    from neuroimaging.viz3d import add_swc, add_swc_cable
+
+    viewer = ViewerModel()
+    image = add_stack(viewer, make_stack(), z_scale=2.5, downsample=2)
+    path = _write_radii_swc(tmp_path / "r.swc")
+    lines = add_swc(viewer, path)
+    cable = add_swc_cable(viewer, path)
+    # the image layer's scale maps its pixels to full-resolution, z-scaled world units;
+    # the SWC is in those units already, so the tree layers keep scale 1, as the lines do
+    assert tuple(image.scale) == (2.5, 2, 2)
+    assert tuple(cable.scale) == tuple(lines.scale) == (1, 1, 1)
+
+
+def test_swc_radii_flag_still_means_balls(monkeypatch):
+    from neuroimaging import viz3d
+
+    seen = {}
+    monkeypatch.setattr(viz3d, "load_stack", lambda p: np.zeros((2, 3, 3)))
+    monkeypatch.setattr(viz3d, "view", lambda *a, **k: seen.update(k))
+    import napari
+
+    monkeypatch.setattr(napari, "run", lambda: None)
+    viz3d.main(["x.tif", "--swc", "a.swc", "--swc-radii"])
+    assert seen["swc_style"] == "balls"
+    viz3d.main(["x.tif", "--swc", "a.swc"])
+    assert seen["swc_style"] is None and seen["tube_sides"] == viz3d.TUBE_SIDES
+    viz3d.main(["x.tif", "--swc", "a.swc", "--swc-style", "lines", "--tube-sides", "6"])
+    assert seen["swc_style"] == "lines" and seen["tube_sides"] == 6
+    with pytest.raises(SystemExit):
+        viz3d.main(["x.tif", "--tube-sides", "2"])
