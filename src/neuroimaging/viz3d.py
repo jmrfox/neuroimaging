@@ -9,11 +9,18 @@ at the bottom left switches to single slices, with a slider to step through Z.
 Optional overlays, from ``neuroimaging.segment`` and ``neuroimaging.mesh``:
     --mask outputs/mask.tif     the neuron mask, as a coloured labels layer
     --mesh outputs/neuron.ply   the surface mesh, as a surface layer
-    --swc outputs/pytube.swc    a traced tree (SWC) as lines; repeat for several, each
-                                gets its own colour (yellow, magenta, orange, white)
-    --swc-radii                 also draw each SWC's thickness: every point as a ball as
-                                wide as its radius (2 x radius), coloured by radius, to
-                                compare widths with the image
+    --swc outputs/pytube.swc    a traced tree (SWC); repeat for several. How it is drawn:
+    --swc-style cable           as a cable model: a tube along every link, as wide as the
+                                SWC radii, shaded and coloured by radius (colour bar top
+                                right; 0 to 8 px, the same for every file); soma as a
+                                ball. The default for a single file with radii (they vary).
+                                Its centre line comes along as a hidden lines layer.
+    --swc-style lines           thin lines, one colour per file (yellow, magenta, orange,
+                                white); the default for several files, to compare them,
+                                or when the radii are all equal
+    --swc-style balls           lines plus a ball 2 x radius across at every point,
+                                coloured by radius (the old view; --swc-radii still works)
+    --tube-sides 10             vertices around each tube (more is rounder, slower)
 Toggle each layer with the eye icon in the layer list to compare them.
 
     --side-by-side              (with --mesh) image on the left, mesh on the right,
@@ -28,6 +35,7 @@ from pathlib import Path
 
 import numpy as np
 
+from neuroimaging.cable import cable_mesh, has_radii, parent_index
 from neuroimaging.viz import contrast_limits, load_stack
 
 GAMMA = 0.6  # same as viz.normalize: lifts faint processes
@@ -35,6 +43,10 @@ COLORMAP = "magma"
 RENDERING = "mip"  # maximum intensity projection along each viewing ray
 MASK_COLOR = "lime"
 SWC_COLORS = ("yellow", "magenta", "orange", "white")
+SWC_STYLES = ("cable", "lines", "balls")
+RADIUS_COLORMAP = "viridis"
+RADIUS_RANGE = (0.0, 8.0)  # px; fixed, so colours mean the same in every file and style
+TUBE_SIDES = 10
 
 
 def add_stack(viewer, stack: np.ndarray, z_scale: float = 1.0, downsample: int = 1, name: str = "stack"):
@@ -113,9 +125,71 @@ def add_swc_radii(viewer, path, name: str | None = None, opacity: float = 0.35):
     rows = np.loadtxt(path, comments="#", ndmin=2)
     zyx, radius = rows[:, [4, 3, 2]].astype(float), rows[:, 5].astype(float)
     return viewer.add_points(zyx, name=name or f"{Path(path).stem} radii", size=2 * radius,
-                             features={"radius": radius}, face_color="radius", face_colormap="viridis",
+                             features={"radius": radius}, face_color="radius", face_colormap=RADIUS_COLORMAP,
                              border_width=0, opacity=opacity, shading="spherical",
-                             face_contrast_limits=(0.0, 8.0))  # same colours for any file: 0 to 8 px
+                             face_contrast_limits=RADIUS_RANGE)
+
+
+def read_swc(path) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Read an SWC file; return (z, y, x) positions, radii, parent rows (-1 = root) and types."""
+    rows = np.loadtxt(path, comments="#", ndmin=2)
+    if rows.size == 0:
+        return np.empty((0, 3)), np.empty(0), np.empty(0, int), np.empty(0, int)
+    return (rows[:, [4, 3, 2]].astype(float), rows[:, 5].astype(float),
+            parent_index(rows[:, 0], rows[:, 6]), rows[:, 1].astype(int))
+
+
+def add_swc_cable(viewer, path, name: str | None = None, sides: int = TUBE_SIDES, colorbar: bool = True):
+    """Draw an SWC tree as a cable model: a tube per link, as wide as the radii, coloured by radius.
+
+    One napari surface layer; positions are used as in the file, like ``add_swc``, so
+    the tubes sit on the lines and the image at any ``--z-scale`` / ``--downsample``.
+    """
+    zyx, radius, parent, types = read_swc(path)
+    verts, faces, values = cable_mesh(zyx, radius, parent, types=types, sides=sides)
+    layer = viewer.add_surface((verts, faces, values), name=name or f"{Path(path).stem} cable",
+                               colormap=RADIUS_COLORMAP, contrast_limits=RADIUS_RANGE, shading="smooth")
+    layer.colorbar.visible = colorbar
+    return layer
+
+
+def add_swc_layers(viewer, swcs, style: str | None = None, tube_sides: int = TUBE_SIDES) -> list:
+    """Draw each SWC in ``style``; return the layers.
+
+    ``style`` None picks per file: cable if its radii vary and it is the only SWC, else
+    lines (several trees are drawn to be compared, and one colour per tree tells them apart).
+
+    cable: the tube surface, plus its centre line as a hidden lines layer;
+    lines: lines only; balls: a ball per point plus the lines.
+    Lines take the colours ``SWC_COLORS`` in turn; only the first cable shows the colour bar.
+    """
+    if style is not None and style not in SWC_STYLES:
+        raise ValueError(f"swc style must be one of {SWC_STYLES}, got {style!r}")
+    layers, colorbar = [], True
+    for i, swc in enumerate(swcs):
+        _, radius, _, types = read_swc(swc)
+        this = style or ("cable" if len(swcs) == 1 and has_radii(radius, types) else "lines")
+        if this == "balls":
+            layers.append(add_swc_radii(viewer, swc))
+        if this == "cable":
+            layers.append(add_swc_cable(viewer, swc, sides=tube_sides, colorbar=colorbar))
+            colorbar = False  # every cable uses the same colour range
+            print(_cable_summary(swc, radius, types, layers[-1]))
+        lines = add_swc(viewer, swc, color=SWC_COLORS[i % len(SWC_COLORS)])
+        lines.visible = this != "cable"  # under a cable, the centre line is one click away
+        layers.append(lines)
+    return layers
+
+
+def _cable_summary(path, radius, types, layer) -> str:
+    dend, soma = radius[types != 1], radius[types == 1]
+    text = f"{Path(path).name}: cable, {len(layer.data[1]):,} triangles"
+    if dend.size:
+        text += f"; radius {dend.min():.2f} to {dend.max():.2f} px"
+    if soma.size:
+        text += f", soma {soma.max():.2f} px"
+    lo, hi = RADIUS_RANGE
+    return text + f"; colours {RADIUS_COLORMAP} from {lo:g} to {hi:g} px"
 
 
 def side_by_side(viewer, mesh_layer) -> None:
@@ -136,11 +210,13 @@ def side_by_side(viewer, mesh_layer) -> None:
 
 def view(stack: np.ndarray, z_scale: float = 1.0, downsample: int = 1, show: bool = True,
          mask: np.ndarray | None = None, mesh: tuple[np.ndarray, np.ndarray] | None = None,
-         split: bool = False, swcs: list | None = None, swc_radii: bool = False):
+         split: bool = False, swcs: list | None = None, swc_style: str | None = None,
+         tube_sides: int = TUBE_SIDES):
     """Open a napari window showing ``stack`` in 3D (plus optional mask and mesh); return the viewer.
 
     ``split`` (needs ``mesh``) shows the image and the mesh side by side; see ``side_by_side``.
-    ``swcs`` are SWC paths drawn as lines; with ``split`` they join the image's panel.
+    ``swcs`` are SWC paths, drawn in ``swc_style`` (one of ``SWC_STYLES``; None: see
+    ``add_swc_layers``); with ``split`` they join the image's panel.
     """
     if split and mesh is None:
         raise ValueError("side-by-side view needs a mesh")
@@ -150,10 +226,7 @@ def view(stack: np.ndarray, z_scale: float = 1.0, downsample: int = 1, show: boo
     add_stack(viewer, stack, z_scale=z_scale, downsample=downsample)
     if mask is not None:
         add_mask(viewer, mask, z_scale=z_scale, downsample=downsample)
-    for i, swc in enumerate(swcs or []):
-        if swc_radii:
-            add_swc_radii(viewer, swc)
-        add_swc(viewer, swc, color=SWC_COLORS[i % len(SWC_COLORS)])
+    add_swc_layers(viewer, swcs or [], style=swc_style, tube_sides=tube_sides)
     if mesh is not None:
         mesh_layer = add_mesh(viewer, *mesh)
         if split:
@@ -174,12 +247,20 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--side-by-side", action="store_true",
                         help="image (and mask) on the left, mesh on the right, one shared camera; needs --mesh")
     parser.add_argument("--swc", type=Path, action="append", default=[],
-                        help="traced tree (SWC) to draw as lines; repeat for several")
-    parser.add_argument("--swc-radii", action="store_true",
-                        help="also draw each SWC's thickness (balls 2 x radius across, coloured by radius)")
+                        help="traced tree (SWC) to draw; repeat for several")
+    parser.add_argument("--swc-style", choices=SWC_STYLES,
+                        help="cable: tubes as wide as the radii (default for one SWC with radii); "
+                             "lines: one colour per tree (default for several SWCs); "
+                             "balls: lines plus a ball per point")
+    parser.add_argument("--swc-radii", action="store_const", const="balls", dest="swc_style",
+                        help="same as --swc-style balls (kept so old commands still run)")
+    parser.add_argument("--tube-sides", type=int, default=TUBE_SIDES,
+                        help=f"vertices around each cable tube (default {TUBE_SIDES})")
     args = parser.parse_args(argv)
     if args.side_by_side and not args.mesh:
         parser.error("--side-by-side needs --mesh")
+    if args.tube_sides < 3:
+        parser.error("--tube-sides must be at least 3")
 
     import napari
 
@@ -196,7 +277,7 @@ def main(argv: list[str] | None = None) -> None:
         print(f"mesh {len(mesh[0]):,} vertices, {len(mesh[1]):,} triangles (made with its own --z-scale)")
     print(f"stack {stack.shape} {stack.dtype}; opening napari viewer")
     view(stack, z_scale=args.z_scale, downsample=args.downsample, mask=mask, mesh=mesh,
-         split=args.side_by_side, swcs=args.swc, swc_radii=args.swc_radii)
+         split=args.side_by_side, swcs=args.swc, swc_style=args.swc_style, tube_sides=args.tube_sides)
     napari.run()
 
 

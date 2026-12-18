@@ -23,7 +23,8 @@ uv run --extra viz3d python -m neuroimaging.viz3d data/preprocessed_stitched.tif
 uv run --extra trace python -m neuroimaging.trace
 # kimimaro settings tuned for a cable model; every knob is an option (see --help and docs/design.md)
 
-# Show the tracings over the image (repeat --swc for several; works with --side-by-side)
+# Show the tracings over the image (repeat --swc for several; works with --side-by-side);
+# several trees are drawn as lines, one colour each, to compare them
 uv run --extra viz3d python -m neuroimaging.viz3d data/preprocessed_stitched.tif --swc outputs/pytube.swc --swc outputs/kimimaro.swc
 
 # Check the tree by hand: delete wrong branches, add missed ones from PyTube's tracing.
@@ -36,8 +37,13 @@ uv run --extra viz3d python -m neuroimaging.cleanup data/preprocessed_stitched.t
 # outputs/neuron_cleaned_radii.swc plus a .json report (with totals over a range of blur values),
 # per-point flags (.csv) and a radius-vs-distance plot; --raw finds where the camera saturated
 uv run python -m neuroimaging.radii outputs/cleaned.tif outputs/neuron_cleaned.swc --raw data/preprocessed_stitched.tif
-# ...and see the widths: balls 2 x radius across, coloured by radius
-uv run --extra viz3d python -m neuroimaging.viz3d data/preprocessed_stitched.tif --swc outputs/neuron_cleaned_radii.swc --swc-radii
+# ...and see it as a cable model: a tube along every branch, as wide as the fitted radii,
+# coloured by radius (colour bar 0 to 8 px); the soma as a ball. The default for one SWC with radii.
+uv run --extra viz3d python -m neuroimaging.viz3d data/preprocessed_stitched.tif --swc outputs/neuron_cleaned_radii.swc
+# the same for the other cells, e.g.
+uv run --extra viz3d python -m neuroimaging.viz3d data/cell2_2p_registered.tif --swc outputs/cell2_2p_registered/neuron_radii.swc
+# other looks: --swc-style lines (thin lines) or --swc-style balls (a ball per point, the old
+# --swc-radii, which still works); --tube-sides N for rounder or lighter tubes (default 10)
 
 # Tests
 uv run --extra viz3d --extra trace pytest
